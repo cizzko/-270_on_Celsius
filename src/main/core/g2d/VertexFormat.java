@@ -1,9 +1,9 @@
 package core.g2d;
 
-import core.Global;
-
 import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
+
+import core.Global;
 
 import static core.g2d.OpenGL.DSA;
 import static org.lwjgl.opengl.GL15.GL_ARRAY_BUFFER;
@@ -16,6 +16,10 @@ public final class VertexFormat {
 
     int vao;
     int refCount = 1;
+
+    public static VertexFormat of(VertexAttribute... vertexAttributes) {
+        return new VertexFormat(vertexAttributes);
+    }
 
     public VertexFormat(VertexAttribute... attributes) {
         this.attributes = attributes;

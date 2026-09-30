@@ -1,15 +1,19 @@
 package core.g2d;
 
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import core.util.Config;
-import core.assets.AssetHandler;
-import core.assets.AssetReleaser;
-import core.assets.AssetResolver;
-
 import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Future;
+
+import javax.imageio.ImageIO;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import core.assets.AssetHandler;
+import core.assets.AssetReleaser;
+import core.assets.AssetResolver;
+import core.graphic.TexturePalette;
+import core.util.Config;
 
 import static core.g2d.Atlas.*;
 import static core.math.MathUtil.toShortExact;
@@ -54,6 +58,10 @@ public final class AtlasHandler extends AssetHandler<Atlas, Void, AtlasHandler.S
             }
             atlas.regions = Map.copyOf(tmpRegions);
             atlas.errorRegion = errorRegion;
+
+            try (var is = Files.newInputStream(dir.resolve(name + ATLAS_EXT))) {
+                TexturePalette.sampleAtlas(atlas.regions, ImageIO.read(is));
+            }
             return atlas;
         });
     }

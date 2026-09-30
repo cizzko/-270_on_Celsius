@@ -1,10 +1,10 @@
 package core.g2d;
 
-import core.assets.AssetsManager;
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+
+import core.assets.AssetsManager;
 
 import static core.Global.assets;
 import static core.assets.AssetsManager.*;
@@ -16,6 +16,8 @@ public final class Shaders {
     public static Shader repeat;
     public static Shader world;
     public static Shader heatHaze;
+
+    public static Shader particleQuad;
 
     public static Shader prePressureShader;
     public static Shader thermalBuoyancyShader;
@@ -38,6 +40,7 @@ public final class Shaders {
         world  = assets.load(Shader.class, "world", LoadType.SYNC,
                 (ShaderHandler.Params params) -> params.fragFile = "default").resultNow();
         heatHaze = assets.load(Shader.class, "heatHaze", LoadType.SYNC).resultNow();
+        particleQuad = assets.load(Shader.class, "particleQuad", LoadType.SYNC).resultNow();
 
         prePressureShader        = loadComputeShader("prePressure");
         thermalBuoyancyShader    = loadComputeShader("thermalBuoyancy");
