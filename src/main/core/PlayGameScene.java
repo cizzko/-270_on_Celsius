@@ -1,15 +1,20 @@
 package core;
 
+import java.util.function.Consumer;
+
 import core.World.Creatures.Physics;
 import core.World.Creatures.Player.Inventory.Inventory;
 import core.World.Creatures.Player.WorkbenchMenu.WorkbenchLogic;
+import core.World.TemperatureMap;
 import core.World.Weather.Sun;
 import core.World.WorldGenerator.Background;
+import core.WorldPart;
 import core.g2d.Shaders;
 import core.g2d.StackfulRender;
 import core.g2d.UniformBuffer.Uniform;
 import core.graphic.GuiDrawing;
 import core.graphic.WorldDrawing;
+import core.graphic.effects.AirEffects;
 import core.util.Commandline;
 import core.util.Debug;
 
@@ -22,6 +27,8 @@ import static core.g2d.Render.*;
 public final class PlayGameScene extends GameScene {
     public final Sun sun = new Sun();
 
+    private AutosaveScene autosave = new AutosaveScene(this);
+
     private boolean paused;
 
     public void togglePaused() {
@@ -29,16 +36,55 @@ public final class PlayGameScene extends GameScene {
     }
 
     public void setPaused(boolean state) {
+        if (paused == state) {
+            return;
+        }
         paused = state;
+        if (autosave.running()) {
+            return;
+        }
+        if (state) {
+            freezeAll();
+        } else {
+            thawAll();
+        }
     }
 
     public boolean isPaused() {
         return paused;
     }
 
+    void freezeAll() {
+        forEachPart(WorldPart::pause);
+    }
+
+    void thawAll() {
+        forEachPart(WorldPart::resume);
+    }
+
+    private void forEachPart(Consumer<WorldPart> part) {
+        if (player != null) {
+            part.accept(player);
+        }
+        if (world != null) {
+            part.accept(world);
+        }
+        part.accept(sun);
+        part.accept(Physics.part());
+        part.accept(Background.part());
+        part.accept(Inventory.part());
+        part.accept(TemperatureMap.part());
+    }
+
     @Override
     public void onInit() {
         Debug.initPlaying();
+        AutoSaveController.setScene(autosave);
+        try {
+            autosave.preload();
+        } catch (Exception t) {
+            Application.log.error("Cassette texture preload failed", t);
+        }
         uiScene.add(hudGroup);
     }
 
@@ -55,7 +101,16 @@ public final class PlayGameScene extends GameScene {
 
     @Override
     protected void update() {
-        AutoSaveController.update();
+        try {
+            if (autosave.running()) {
+                autosave.update();
+                return;
+            }
+            AutoSaveController.update();
+        } catch (Exception t) {
+            Application.log.error("Error updating autosave in PlayGameScene", t);
+            autosave.finish();
+        }
         Physics.updatePhysics(this);
         player.updateCamera();
         sun.update();
@@ -89,6 +144,8 @@ public final class PlayGameScene extends GameScene {
             Debug.drawDebugBorders();
         }
 
+        autosave.draw();
+
         GuiDrawing.drawBlocksGui();
 
         uiScene.draw();
@@ -96,6 +153,7 @@ public final class PlayGameScene extends GameScene {
         Inventory.draw();
         drawCurrentHP();
         Debug.drawTextValues();
+        Commandline.draw();
     }
 
     @Override
@@ -111,5 +169,7 @@ public final class PlayGameScene extends GameScene {
         world = null;
         entityPool.clear();
         WorldDrawing.resetState();
+        TemperatureMap.stop();
+        AirEffects.heatHazePost.reset();
     }
 }

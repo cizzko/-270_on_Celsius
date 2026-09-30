@@ -1,7 +1,7 @@
 package core.ui.animation;
 
-import core.ui.Element;
 import core.math.Interpolation;
+import core.ui.Element;
 
 public final class Actions {
     private Actions() {}
@@ -26,8 +26,31 @@ public final class Actions {
         return action;
     }
 
+    public static <A extends MoveAction.Positioned> MoveAction<A> move(float x, float y, float duration, Interpolation interpolation) {
+        var action = new MoveAction<A>();
+        action.setTo(x, y);
+        action.setDuration(duration);
+        action.setInterpolation(interpolation);
+        return action;
+    }
+
+    public static <A extends ScaleAction.Scaled> ScaleAction<A> scale(float scale, float duration, Interpolation interpolation) {
+        var action = new ScaleAction<A>();
+        action.setTo(scale);
+        action.setDuration(duration);
+        action.setInterpolation(interpolation);
+        return action;
+    }
+
     public static <A> SequenceAction<A> sequence(Action<A> action1, Action<A> action2) {
         var action = new SequenceAction<A>();
+        action.addAction(action1);
+        action.addAction(action2);
+        return action;
+    }
+
+    public static <A> ParallelAction<A> parallel(Action<A> action1, Action<A> action2) {
+        var action = new ParallelAction<A>();
         action.addAction(action1);
         action.addAction(action2);
         return action;

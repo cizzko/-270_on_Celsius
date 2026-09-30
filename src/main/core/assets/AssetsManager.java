@@ -1,13 +1,10 @@
 package core.assets;
 
 import core.audio.AudioHandler;
+import core.g2d.*;
 import core.util.Config;
 import core.GameSettings;
 import core.Global;
-import core.g2d.AtlasHandler;
-import core.g2d.FontHandler;
-import core.g2d.ShaderHandler;
-import core.g2d.TextureHandler;
 import core.util.TypeUtil;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import org.apache.logging.log4j.LogManager;
@@ -79,6 +76,7 @@ public final class AssetsManager {
         register(new TextureHandler());
         register(new AtlasHandler());
         register(new AudioHandler());
+        register(new GifAnimationHandler());
 
         copyFromResource(config, "configDefault.properties", "config.properties");
 

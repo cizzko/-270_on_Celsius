@@ -1,9 +1,11 @@
 package core;
 
-import core.util.Config;
-import core.ui.menu.Pause;
-import core.util.Debug;
 import org.lwjgl.glfw.GLFW;
+
+import core.ui.menu.Pause;
+import core.util.Commandline;
+import core.util.Config;
+import core.util.Debug;
 
 import static core.Global.*;
 import static core.Window.windowFocused;
@@ -11,8 +13,16 @@ import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_LEFT;
 
 public final class Hotkeys {
     public static void inputUpdate() {
-        if (Global.input.justPressed(GLFW.GLFW_KEY_F12)) {
+        if (Global.input.justPressed(GLFW.GLFW_KEY_F11)) {
             Window.toggleFullscreen();
+        }
+        //todo вообще для тестов добавил, но оказалось удобно, надо кнопку подобрать
+        if (Global.input.justPressed(GLFW.GLFW_KEY_F12)) {
+            try {
+                AutoSaveController.autosave();
+            } catch (Exception t) {
+                Application.log.error(t);
+            }
         }
         if (Debug.debugLevel > 0) {
             if (input.scrollDelta() > 0) {
@@ -33,7 +43,11 @@ public final class Hotkeys {
 
     public static void updateHotkeys(PlayGameScene scene) {
         Pause pauseMenu = UIMenus.pause();
-        if (Global.input.justPressed(org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE)) {
+        if (Global.input.justPressed(GLFW.GLFW_KEY_ESCAPE)) {
+            if (Commandline.isConsoleOpen()) {
+                Commandline.toggle();
+                return;
+            }
             boolean toggle = pauseMenu.toggle();
             if (toggle) {
                 uiScene.setFocus(pauseMenu);
