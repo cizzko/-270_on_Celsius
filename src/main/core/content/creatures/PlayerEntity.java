@@ -1,26 +1,29 @@
 package core.content.creatures;
 
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+
+import org.jetbrains.annotations.Nullable;
+
 import core.Constants;
-import core.graphic.ShadowMap;
-import core.math.MathUtil;
-import core.math.TmpShapes;
-import core.util.Config;
 import core.Global;
 import core.Time;
 import core.World.Creatures.Physics;
 import core.World.Creatures.Player.WorkbenchMenu.WorkbenchLogic;
 import core.World.WorldUtils;
+import core.WorldPart;
 import core.content.ItemGrid;
 import core.content.ItemStack;
 import core.content.entity.BaseCreatureEntity;
-import core.content.entity.comp.PhysicalBody;
 import core.content.entity.comp.InventoryComponent;
+import core.content.entity.comp.PhysicalBody;
 import core.g2d.StackfulRender;
+import core.graphic.ShadowMap;
+import core.math.MathUtil;
 import core.math.Point2i;
+import core.math.TmpShapes;
 import core.math.Vector2f;
+import core.util.Config;
 import core.util.Debug;
-import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-import org.jetbrains.annotations.Nullable;
 
 import static core.Global.*;
 import static core.World.Creatures.Physics.GRAVITY;
@@ -30,24 +33,21 @@ import static org.lwjgl.glfw.GLFW.*;
 
 public class PlayerEntity
         extends BaseCreatureEntity<PlayerType>
-        implements InventoryComponent {
+        implements InventoryComponent, WorldPart {
 
     private static final Vector2f tmp = new Vector2f();
     private static final Vector2f direction = new Vector2f();
 
-    // Базовая скорость прыжка. Чуть больше 2 блоков
     private static final float BASE_JUMP = 18.35f * GRAVITY;
-    // Прыгаем где-то на 3 блока
     private static final float MAX_JUMP  = 1.25f * BASE_JUMP;
     private static final float ADDICTION = 0.15f * GRAVITY;
     // 99% от обычной скорости
     private static final float AIR_SPEED_LIMIT = 0.99f;
-    // Коэффициент отзывчивости управления в воздухе за кадр
     private static final float AIR_SPEED_RESISTANCE = 0.45f;
 
-    public final Point2i itemInHandIdx = new Point2i(), draggingItemIdx = new Point2i();
+    public Point2i itemInHandIdx = new Point2i(), draggingItemIdx = new Point2i();
 
-    private final ObjectArrayList<ObjectArrayList<@Nullable ItemStack>> items;
+    private ObjectArrayList<ObjectArrayList<@Nullable ItemStack>> items;
 
     public float lastDamage = 0;
     public long lastDamageTime = 0; // ms
@@ -167,7 +167,6 @@ public class PlayerEntity
             float wishX = Math.signum(direction.x);
             float currentSpeedInWishDir = velocity.x * wishX;
 
-            // Лимит воздушной скорости за один кадр.
             float airSpeedCap = AIR_SPEED_LIMIT * (speed * Physics.SPEED_FACTOR);
 
             float d = airSpeedCap - currentSpeedInWishDir;
@@ -260,7 +259,23 @@ public class PlayerEntity
 
     public static boolean smoothedCamera = Config.getBoolean("SmoothedCamera");
 
+    private boolean simFrozen;
+
+    @Override
+    public void pause() {
+        simFrozen = true;
+    }
+
+    @Override
+    public void resume() {
+        simFrozen = false;
+    }
+
     public void updateCamera() {
+        if (simFrozen) {
+            return;
+        }
+
         if (isDead()) {
             return;
         }
@@ -286,7 +301,6 @@ public class PlayerEntity
         return 2;
     }
 
-    //todo хз поиграться надо
     @Override
     public float heatEmitting() {
         return creature().heatEmitting;

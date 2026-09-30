@@ -1,5 +1,7 @@
 package core.World.Weather;
 
+import org.lwjgl.glfw.GLFW;
+
 import core.GameObject;
 import core.Load;
 import core.Time;
@@ -10,7 +12,6 @@ import core.graphic.Color;
 import core.graphic.Colorf;
 import core.graphic.ShadowMap;
 import core.util.Debug;
-import org.lwjgl.glfw.GLFW;
 
 import static core.Global.*;
 import static core.World.WorldGenerator.WorldGeneratorConstants.COPY_SIZE;
@@ -40,11 +41,13 @@ public class Sun extends GameObject {
     private static final float TIME_DURATION = 1200;
 
     public static float sunLightAt(int x) {
-        float time = getTimeAtWorldX(x);
-        return time / TIME_DURATION;
+        return getTimeAtWorldX(x) / TIME_DURATION;
     }
 
     public void update() {
+        if (paused()) {
+            return;
+        }
         float effectiveWorldWidth = world.sizeX - COPY_SIZE;
 
         if (Debug.debugLevel > 0) {
@@ -135,7 +138,9 @@ public class Sun extends GameObject {
 
     @Override
     public void draw() {
+        StackfulRender.z(Render.LAYER_BACKGROUND);
         StackfulRender.draw(skyBackgroundTex, skyColor.rgba8888(), 0, 0);
+        StackfulRender.z(Render.LAYER_SUN);
         StackfulRender.blending(Render.BLENDING_PREMUL);
         StackfulRender.draw(sunsetTex, sunsetColor.rgba8888(), 0, 0);
         StackfulRender.draw(sunTex, sunColor.rgba8888(), x, y);

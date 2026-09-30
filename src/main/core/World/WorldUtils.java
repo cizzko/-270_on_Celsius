@@ -1,7 +1,13 @@
 package core.World;
 
+import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.concurrent.ThreadLocalRandom;
+
 import core.Application;
-import core.util.Config;
 import core.Global;
 import core.World.Creatures.Physics;
 import core.WorldCoordinates;
@@ -11,10 +17,7 @@ import core.content.creatures.ItemEntity;
 import core.content.entity.CreatureEntity;
 import core.content.structures.Structure;
 import core.math.Point2i;
-
-import java.io.IOException;
-import java.nio.file.Path;
-import java.util.concurrent.ThreadLocalRandom;
+import core.util.Config;
 
 import static core.Global.*;
 import static core.World.World.findSurfaceY;
@@ -107,11 +110,42 @@ public class WorldUtils {
         }
     }
 
-    public static void saveWorld(World world, Path file) {
+    public static boolean saveWorld(World world, Path file) {
+        if (world == null || file == null) {
+            Application.log.error("Failed to save world: world or file is null");
+            return false;
+        }
+        Path tmpFile = null;
         try {
-            Config.json.writeValue(file.toFile(), world);
-        } catch (IOException e) {
-            Application.log.error("Failed to world to file '{}'", file, e);
+            Path parent = file.getParent();
+            if (parent != null && Files.notExists(parent)) {
+                Files.createDirectories(parent);
+            }
+            tmpFile = file.resolveSibling(file.getFileName().toString() + ".tmp");
+            Config.json.writeValue(tmpFile.toFile(), world);
+
+            if (!Files.exists(tmpFile) || Files.size(tmpFile) == 0) {
+                throw new IOException("Save verification failed: temp file is missing or empty (" + tmpFile + ")");
+            }
+
+            try {
+                Files.move(tmpFile, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmpFile, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+
+            if (!Files.exists(file) || Files.size(file) == 0) {
+                throw new IOException("Save verification failed: destination file is missing or empty (" + file + ")");
+            }
+            return true;
+        } catch (Exception e) {
+            Application.log.error("Failed to write world to file '{}'", file, e);
+            if (tmpFile != null) {
+                try {
+                    Files.deleteIfExists(tmpFile);
+                } catch (Exception ignored) {}
+            }
+            return false;
         }
     }
 

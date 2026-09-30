@@ -1,7 +1,13 @@
 package core.World.WorldGenerator;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.IntStream;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import core.*;
-import core.util.Config;
 import core.World.PerlinNoiseGenerator;
 import core.World.TemperatureMap;
 import core.World.World;
@@ -12,14 +18,9 @@ import core.graphic.ShadowMap;
 import core.math.MathUtil;
 import core.math.Point2i;
 import core.ui.menu.CreatePlanet;
+import core.util.Config;
 import core.util.Debug;
 import core.util.FixedBitset;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ThreadLocalRandom;
-import java.util.stream.IntStream;
 
 import static core.Global.*;
 import static core.World.World.findSurfaceY;
@@ -159,7 +160,7 @@ public class WorldGenerator {
     private static void generateRelief(World world) {
         int worldWidth = world.sizeX;
         //карта высот
-        //todo
+
         float[] worldHeights = new float[world.sizeX];
         //карта биомов
         Biomes[] worldXBiomes = new Biomes[world.sizeX];
@@ -605,6 +606,7 @@ public class WorldGenerator {
 
             setGameScene(playGameScene);
             gameState = GameState.PLAYING;
+            TemperatureMap.start();
         });
     }
 

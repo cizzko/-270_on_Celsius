@@ -1,21 +1,23 @@
 package core.World;
 
+import java.util.Arrays;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import core.Time;
-import core.World.WorldGenerator.Biomes;
 import core.World.Weather.Sun;
+import core.World.WorldGenerator.Biomes;
+import core.WorldPart;
 import core.content.blocks.Block;
 import core.content.entity.LivingEntity;
 import core.math.MathUtil;
 import core.util.BatchScope;
 import core.util.Debug;
 import core.util.Disposable;
-
-import java.util.Arrays;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static core.Global.*;
 import static core.World.WorldGenerator.WorldGeneratorConstants.*;
@@ -26,6 +28,34 @@ import static java.lang.Math.clamp;
 //тут надо что то/кто то умное
 //todo формула хеттрансфера для сущностей уехала кудат
 public final class TemperatureMap implements Disposable {
+    private static final AtomicBoolean SIM_PAUSED = new AtomicBoolean();
+
+    public static void pause() {
+        SIM_PAUSED.set(true);
+    }
+
+    public static void resume() {
+        SIM_PAUSED.set(false);
+    }
+
+    public static WorldPart part() {
+        return Part.INSTANCE;
+    }
+
+    private static final class Part implements WorldPart {
+        static final Part INSTANCE = new Part();
+
+        @Override
+        public void pause() {
+            TemperatureMap.pause();
+        }
+
+        @Override
+        public void resume() {
+            TemperatureMap.resume();
+        }
+    }
+
     private static float avgFrameTimeNs = 0f;
     private static int consecutiveGoodFrames = 0;
     private static boolean simplifyNextFrame = false;
@@ -82,7 +112,6 @@ public final class TemperatureMap implements Disposable {
     private static final float PREDICT_VELOCITY_MULT = 3.0f;
     private static final float CHUNK_SPREAD_TEMP_THRESHOLD = SLEEP_TEMP_THRESHOLD * 1.5f;
 
-    //todo нормальная теплопередача
     private static final float CONDUCTIVITY_SCALE = 0.8f / 170f;
     private static final float CAPACITY_SCALE = 1f / 600f;
     private static final float MIN_CAPACITY = 0.05f;
@@ -192,8 +221,7 @@ public final class TemperatureMap implements Disposable {
 
                 if (y >= biomeBottom && y <= biomeTop) {
                     temp = (float) biomeTemp;
-                }
-                else if (solid) {
+                } else if (solid) {
                     if (y <= yLowerBound) {
                         temp = (float) (1000 * Math.exp(-c * y) + 12.0);
                     } else {
@@ -266,7 +294,7 @@ public final class TemperatureMap implements Disposable {
 
         var scope = new BatchScope(world.genPool);
         scheduler = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
-            private final AtomicInteger threadId = new AtomicInteger(0);
+            private AtomicInteger threadId = new AtomicInteger(0);
 
             @Override
             public Thread newThread(Runnable r) {
@@ -281,6 +309,9 @@ public final class TemperatureMap implements Disposable {
         });
 
         scheduler.scheduleAtFixedRate(() -> {
+            if (SIM_PAUSED.get()) {
+                return;
+            }
             long tickStartNs = System.nanoTime();
             update(scope);
             tickDtSeconds = (System.nanoTime() - tickStartNs) / 1_000_000_000.0;
@@ -1185,18 +1216,22 @@ public final class TemperatureMap implements Disposable {
         markAreaActive(x, y, 1);
     }
 
-    @Override
-    public void close() {
+    public static void stop() {
         if (scheduler != null) {
             scheduler.shutdown();
             try {
-                scheduler.awaitTermination(2, TimeUnit.SECONDS);
+                scheduler.awaitTermination(1, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } finally {
                 scheduler = null;
             }
         }
+    }
+
+    @Override
+    public void close() {
+        stop();
     }
 
     public record Wind(float force, float angle) {

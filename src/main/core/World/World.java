@@ -1,5 +1,10 @@
 package core.World;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Objects;
+import java.util.concurrent.ForkJoinPool;
+
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.core.JacksonException;
@@ -12,9 +17,17 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.fasterxml.jackson.databind.deser.std.StdDeserializer;
 import com.fasterxml.jackson.databind.ser.std.StdSerializer;
+
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.jetbrains.annotations.Nullable;
+
 import core.Application;
 import core.GameState;
 import core.World.WorldGenerator.Biomes;
+import core.WorldPart;
 import core.content.blocks.Block;
 import core.content.blocks.data.TileData;
 import core.content.entity.BlockEntity;
@@ -22,15 +35,6 @@ import core.graphic.ShadowMap;
 import core.math.MathUtil;
 import core.math.Point2i;
 import core.util.Debug;
-import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-import org.jetbrains.annotations.Nullable;
-
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.util.Objects;
-import java.util.concurrent.ForkJoinPool;
 
 import static core.Constants.availableProcessors;
 import static core.Global.*;
@@ -45,7 +49,7 @@ import static core.World.WorldGenerator.WorldGeneratorConstants.COPY_SIZE;
 /// }
 /// ```
 @JsonSerialize(using = World.WorldSerializer.class)
-public final class World {
+public final class World implements WorldPart {
     private static final Logger log = LogManager.getLogger(World.class);
 
     static volatile Block lastBlock = null;
@@ -68,7 +72,6 @@ public final class World {
 
     @JsonIgnore
     public final Biomes[] biomes;
-
     public final Meta meta;
 
     public boolean getRootBlockPosTo(Point2i pos, Point2i out) { return getRootBlockPosTo(pos.x, pos.y, out); }
@@ -156,7 +159,26 @@ public final class World {
         this.meta = meta;
     }
 
+    private volatile boolean frozen;
+
+    @Override
+    public void pause() {
+        frozen = true;
+    }
+
+    @Override
+    public void resume() {
+        frozen = false;
+    }
+
+    public boolean isFrozen() {
+        return frozen;
+    }
+
     public void update() {
+        if (frozen) {
+            return;
+        }
         entity.values().forEach(ent -> {
             try {
                 ent.update();
@@ -611,7 +633,6 @@ public final class World {
                 });
                 gen.writeEndObject();
             }
-
 
             if (!value.entity.isEmpty()) {
                 gen.writeObjectFieldStart("entity");

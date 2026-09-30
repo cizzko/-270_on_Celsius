@@ -1,6 +1,7 @@
 package core.World.WorldGenerator;
 
 import core.Constants;
+import core.WorldPart;
 import core.g2d.Render;
 import core.g2d.StackfulRender;
 import core.g2d.Texture;
@@ -28,8 +29,42 @@ public class Background {
     static double backgroundScrollX = 0f;
     static double lastPlayerX = 0f;
     static boolean isInitialized = false;
+    private static volatile boolean frozen;
+
+    public static void pause() {
+        frozen = true;
+    }
+
+    public static void resume() {
+        frozen = false;
+    }
+
+    public static boolean isFrozen() {
+        return frozen;
+    }
+
+    public static WorldPart part() {
+        return Part.INSTANCE;
+    }
+
+    private static final class Part implements WorldPart {
+        static final Part INSTANCE = new Part();
+
+        @Override
+        public void pause() {
+            Background.pause();
+        }
+
+        @Override
+        public void resume() {
+            Background.resume();
+        }
+    }
 
     public static void update() {
+        if (frozen) {
+            return;
+        }
         Biomes biome = world.getBiomes(player.blockX());
         long t = System.currentTimeMillis();
 
@@ -84,7 +119,7 @@ public class Background {
 
     public static void draw() {
         StackfulRender.pushState(() -> {
-            StackfulRender.z(Render.LAYER_BACKGROUND);
+            StackfulRender.z(Render.LAYER_SCENERY);
             StackfulRender.scale(SCALE_X, SCALE_Y);
 
             var bPrev = drawPrevBack;

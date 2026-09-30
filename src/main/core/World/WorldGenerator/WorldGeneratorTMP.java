@@ -1,28 +1,30 @@
 package core.World.WorldGenerator;
 
-import core.*;
-import core.World.PerlinNoiseGenerator;
-import core.World.TemperatureMap;
-import core.World.World;
-import core.World.WorldUtils;
-import core.content.blocks.Block;
-import core.content.blocks.Block.Type;
-import core.graphic.ShadowMap;
-import core.math.MathUtil;
-import core.math.Point2i;
-import core.ui.menu.CreatePlanet;
-import core.util.BatchScope;
-import core.util.Debug;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.random.RandomGenerator;
 import java.util.random.RandomGeneratorFactory;
+
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import core.*;
+import core.World.PerlinNoiseGenerator;
+import core.World.TemperatureMap;
+import core.World.World;
+import core.World.WorldUtils;
+import core.content.blocks.Block.Type;
+import core.content.blocks.Block;
+import core.graphic.ShadowMap;
+import core.math.MathUtil;
+import core.math.Point2i;
+import core.ui.menu.CreatePlanet;
+import core.util.BatchScope;
+import core.util.Debug;
 
 import static core.Global.*;
 import static core.World.World.findSurfaceY;
@@ -87,9 +89,6 @@ public class WorldGeneratorTMP {
                     .thenRun(
                             timedRun("generating temperature map",
                             () -> TemperatureMap.generate()))
-                    .thenRun(
-                            timedRun("starting temperature map",
-                            () -> TemperatureMap.start()))
                     .thenRun(() -> {
                         log("generating done! Total time: " + (System.currentTimeMillis() - totalStartTime) + "ms");
                         Debug.saveWorldImage();
@@ -866,6 +865,7 @@ public class WorldGeneratorTMP {
 
             setGameScene(playGameScene);
             gameState = GameState.PLAYING;
+            TemperatureMap.start();
         });
     }
 

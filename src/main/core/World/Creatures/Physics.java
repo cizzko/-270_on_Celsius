@@ -1,8 +1,11 @@
 package core.World.Creatures;
 
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+
 import core.Constants;
 import core.PlayGameScene;
 import core.Time;
+import core.WorldPart;
 import core.content.blocks.Block;
 import core.content.creatures.ItemEntity;
 import core.content.entity.Entity;
@@ -12,7 +15,6 @@ import core.graphic.ShadowMap;
 import core.math.AABB;
 import core.math.MathUtil;
 import core.math.Vector2f;
-import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 
 import static core.Global.*;
 import static core.World.Creatures.Player.Player.noClip;
@@ -36,8 +38,40 @@ public final class Physics {
     // Множитель, гарантирующий ровно 10 ХП урона при падении с 5 блоков для сущности с массой 1.0 (эталон - игрок)
     private static final float FALL_DAMAGE_MULTIPLIER = 10f / (FALL_DAMAGE_SPEED_THRESHOLD*FALL_DAMAGE_SPEED_THRESHOLD);
 
+    private static volatile boolean paused;
+
+    public static void pause() {
+        paused = true;
+    }
+
+    public static void resume() {
+        paused = false;
+    }
+
+    public static boolean isPaused() {
+        return paused;
+    }
+
+    public static WorldPart part() {
+        return Part.INSTANCE;
+    }
+
+    private static final class Part implements WorldPart {
+        static final Part INSTANCE = new Part();
+
+        @Override
+        public void pause() {
+            Physics.pause();
+        }
+
+        @Override
+        public void resume() {
+            Physics.resume();
+        }
+    }
+
     public static void updatePhysics(PlayGameScene scene) {
-        if (scene.isPaused()) {
+        if (scene.isPaused() || paused) {
             return;
         }
         updateMovement();

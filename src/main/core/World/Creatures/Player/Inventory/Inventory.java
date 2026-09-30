@@ -1,22 +1,5 @@
 package core.World.Creatures.Player.Inventory;
 
-import core.Global;
-import core.Time;
-import core.World.Creatures.Physics;
-import core.World.WorldUtils;
-import core.content.blocks.Block;
-import core.content.creatures.ItemEntity;
-import core.content.ItemStack;
-import core.content.items.Item;
-import core.content.items.ItemBlock;
-import core.content.entity.comp.InventoryComponent;
-import core.g2d.Atlas;
-import core.g2d.StackfulRender;
-import core.graphic.WorldDrawing;
-import core.math.Point2i;
-import core.util.Config;
-import org.jetbrains.annotations.Nullable;
-
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -28,16 +11,37 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 
+import org.jetbrains.annotations.Nullable;
+
+import core.Global;
+import core.Time;
+import core.World.Creatures.Physics;
+import core.World.WorldUtils;
+import core.WorldPart;
+import core.content.ItemStack;
+import core.content.blocks.Block;
+import core.content.creatures.ItemEntity;
+import core.content.entity.comp.InventoryComponent;
+import core.content.items.Item;
+import core.content.items.ItemBlock;
+import core.g2d.Atlas;
+import core.g2d.StackfulRender;
+import core.graphic.WorldDrawing;
+import core.math.Point2i;
+import core.util.Config;
+
 import static core.Global.*;
 import static core.World.WorldUtils.getDistanceToMouse;
 import static core.WorldCoordinates.toWorld;
 import static core.graphic.Color.rgba8888;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_TAB;
 import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_LEFT;
 import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_RIGHT;
-import static org.lwjgl.glfw.GLFW.GLFW_KEY_TAB;
 
 public class Inventory {
     public static boolean inventoryOpen = false;
+
+    private static volatile boolean frozen;
     private static final boolean buildGrid = Config.getBoolean("BuildGrid");
 
     private static final int VISIBLE_COLUMNS = 6;
@@ -62,11 +66,8 @@ public class Inventory {
 
     private static final ArrayList<ItemStack> allItems = new ArrayList<>();
     private static final ArrayList<Point2i> allSlots = new ArrayList<>();
-
     private static final ArrayList<ActiveEntity> activeEntities = new ArrayList<>();
-
-    private static ArrayList<Point2i> candidates = new ArrayList<>();
-
+    private static final ArrayList<Point2i> candidates = new ArrayList<>();
     private static final ArrayList<Integer> display = new ArrayList<>();
     private static final ArrayList<Point2i> targets = new ArrayList<>();
 
@@ -85,6 +86,9 @@ public class Inventory {
     private static final Point2i dragFrom = new Point2i();
 
     public static void update() {
+        if (frozen) {
+            return;
+        }
         if (input.justPressed(GLFW_KEY_TAB)) {
             inventoryOpen = !inventoryOpen;
             if (inventoryOpen) {
@@ -140,7 +144,6 @@ public class Inventory {
         rebuildVisible();
     }
 
-    //todo
     private static void fillTest() {
         if (testFilled) {
             return;
@@ -167,6 +170,106 @@ public class Inventory {
         relCell.clear();
         lastScroll = 0;
         resetDrag();
+    }
+
+    public static void setOpen(boolean open) {
+        if (inventoryOpen == open) {
+            return;
+        }
+        inventoryOpen = open;
+        if (open) {
+            open();
+        } else {
+            close();
+        }
+    }
+
+    public static boolean isFrozen() {
+        return frozen;
+    }
+
+    public static void pause() {
+        frozen = true;
+    }
+
+    public static void resume() {
+        frozen = false;
+    }
+
+    public static WorldPart part() {
+        return Part.INSTANCE;
+    }
+
+    private static final class Part implements WorldPart {
+        static final Part INSTANCE = new Part();
+
+        @Override
+        public void pause() {
+            Inventory.pause();
+        }
+
+        @Override
+        public void resume() {
+            Inventory.resume();
+        }
+    }
+
+    public static final class Snapshot {
+        public boolean inventoryOpen;
+        public int scrollOffset;
+        public int itemInHandX = -1, itemInHandY = -1;
+        public int draggingX = -1, draggingY = -1;
+        public int dragIdx = -1;
+        public boolean dragMoved;
+        public float dragStartX, dragStartY;
+        public int dragFromX, dragFromY;
+        public Map<String, Integer> pinned = new HashMap<>();
+        public Map<String, Point2i> relCell = new HashMap<>();
+    }
+
+    //todo красота какая
+    public static Snapshot capture() {
+        Snapshot s = new Snapshot();
+        s.inventoryOpen = inventoryOpen;
+        s.scrollOffset = scrollOffset;
+        s.itemInHandX = player.itemInHandIdx.x;
+        s.itemInHandY = player.itemInHandIdx.y;
+        s.draggingX = player.draggingItemIdx.x;
+        s.draggingY = player.draggingItemIdx.y;
+        s.dragIdx = dragIdx;
+        s.dragMoved = dragMoved;
+        s.dragStartX = dragStartX;
+        s.dragStartY = dragStartY;
+        s.dragFromX = dragFrom.x;
+        s.dragFromY = dragFrom.y;
+        s.pinned.putAll(pinned);
+        for (Map.Entry<String, Point2i> e : relCell.entrySet()) {
+            s.relCell.put(e.getKey(), new Point2i(e.getValue()));
+        }
+        return s;
+    }
+
+    public static void restore(Snapshot s) {
+        setOpen(s.inventoryOpen);
+        player.itemInHandIdx.set(s.itemInHandX, s.itemInHandY);
+        if (s.draggingX >= 0) {
+            player.draggingItemIdx.set(s.draggingX, s.draggingY);
+        }
+        if (s.inventoryOpen) {
+            scrollOffset = s.scrollOffset;
+            pinned.clear();
+            pinned.putAll(s.pinned);
+            relCell.clear();
+            relCell.putAll(s.relCell);
+            dragIdx = s.dragIdx;
+            dragMoved = s.dragMoved;
+            dragStartX = s.dragStartX;
+            dragStartY = s.dragStartY;
+            dragFrom.set(s.dragFromX, s.dragFromY);
+            if (dragIdx < 0 || dragIdx >= activeEntities.size()) {
+                resetDrag();
+            }
+        }
     }
 
     private static void buildItems() {
@@ -618,6 +721,9 @@ public class Inventory {
     }
 
     public static void updateBlocksPreview() {
+        if (frozen) {
+            return;
+        }
         var itemInHand = player.getItemInHand();
         if (itemInHand != null && itemInHand.item() instanceof ItemBlock b) {
             Point2i blockPos = input.mouseBlockPos();
@@ -701,14 +807,8 @@ public class Inventory {
         int startY = playerBY + START_Y_OFFSET;
 
         candidates.sort((a, b) -> {
-            int idealX_A = Math.abs(a.x - centerX);
-            int idealY_A = a.y >= startY ? (a.y - startY) : (startY - a.y) * 2;
-
-            int idealX_B = Math.abs(b.x - centerX);
-            int idealY_B = b.y >= startY ? (b.y - startY) : (startY - b.y) * 2;
-
-            int penaltyA = Math.max(0, idealX_A - targetWidth / 2) + Math.max(0, idealY_A - targetHeight);
-            int penaltyB = Math.max(0, idealX_B - targetWidth / 2) + Math.max(0, idealY_B - targetHeight);
+            int penaltyA = Math.max(0, Math.abs(a.x - centerX) - targetWidth / 2) + Math.max(0, (a.y >= startY ? (a.y - startY) : (startY - a.y) * 2) - targetHeight);
+            int penaltyB = Math.max(0, Math.abs(b.x - centerX) - targetWidth / 2) + Math.max(0, (b.y >= startY ? (b.y - startY) : (startY - b.y) * 2) - targetHeight);
 
             if (penaltyA != penaltyB) {
                 return Integer.compare(penaltyA, penaltyB);
@@ -988,7 +1088,7 @@ public class Inventory {
     }
 
     private static class ActiveEntity {
-        final ItemEntity entity;
+        ItemEntity entity;
         int itemIndex;
         Point2i target;
         boolean leaving;
