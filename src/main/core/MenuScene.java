@@ -56,6 +56,7 @@ public final class MenuScene extends GameScene {
         drawLoading();
         uiScene.draw();
         Debug.drawTextValues();
+        Commandline.draw();
     }
 
     @Override

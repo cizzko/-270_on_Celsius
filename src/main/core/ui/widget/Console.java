@@ -1,18 +1,20 @@
 package core.ui.widget;
 
-import core.ui.ClickListener;
-import core.ui.ClickType;
-import core.ui.Style;
-import core.ui.Styles;
+import java.util.ArrayList;
+
+import org.jetbrains.annotations.Nullable;
+import org.lwjgl.glfw.GLFW;
+
 import core.g2d.Fill;
+import core.graphic.Color;
 import core.graphic.GuiDrawing;
 import core.input.InputListener;
 import core.math.MathUtil;
 import core.math.Rectangle;
-import org.jetbrains.annotations.Nullable;
-import org.lwjgl.glfw.GLFW;
-
-import java.util.ArrayList;
+import core.ui.ClickListener;
+import core.ui.ClickType;
+import core.ui.Style;
+import core.ui.Styles;
 
 public final class Console extends Panel {
     private static final int FLAG_ZERO = GROUP_LAST_FLAG << 1;
@@ -20,8 +22,8 @@ public final class Console extends Panel {
     public static final float sliderWidth  = 8;
     public static final float sliderHeight = 30;
 
-    private final ArrayList<String> history = new ArrayList<>();
-    private final int historySize = 16;
+    private ArrayList<String> history = new ArrayList<>();
+    private int historySize = 64;
 
     private int index;
     private float sliderY;
@@ -82,17 +84,6 @@ public final class Console extends Panel {
         if (isFlag(FLAG_ZERO)) {
             setFlag(FLAG_ZERO, false);
             sliderY = y+height-sliderHeight/2f;
-            // FIXME Не установило координату/разме при открытии F5
-            // java.lang.Exception
-            //         at core.main/core.ui.Console.sliderY(Console.java:86)
-            //         at core.main/core.ui.Console.drawThis(Console.java:131)
-            //         at core.main/core.ui.LayoutGroup.draw(LayoutGroup.java:50)
-            //         at core.main/core.ui.LayoutGroup.draw(LayoutGroup.java:55)
-            //         at core.main/core.ui.LayoutGroup.draw(LayoutGroup.java:55)
-            //         at core.main/core.UIScene.draw(UIScene.java:94)
-            //         at core.main/core.MenuScene.draw(MenuScene.java:51)
-            //         at core.main/core.GameScene.readyLoop(GameScene.java:93)
-            //         at core.main/core.GameScene.loop(GameScene.java:70)
         }
         return sliderY;
     }
@@ -132,7 +123,7 @@ public final class Console extends Panel {
                 break;
             }
 
-            GuiDrawing.drawText(x + ox, lineY, str, Styles.TEXT_COLOR);
+            GuiDrawing.drawText(x + ox, lineY, str, (str.startsWith("[ERROR]") || str.startsWith("  ") || str.contains("Exception") || str.contains("Error")) ? Color.red : Styles.TEXT_COLOR.rgba8888());
             lineY += lineHeight;
         }
 
