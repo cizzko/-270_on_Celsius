@@ -1,11 +1,10 @@
 package core.g2d;
 
-import core.Global;
-import org.intellij.lang.annotations.MagicConstant;
-
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.util.Objects;
+
+import org.intellij.lang.annotations.MagicConstant;
 
 import static org.lwjgl.opengl.GL11.*;
 
@@ -17,14 +16,13 @@ public final class Render {
     public @interface PrimitiveType {}
 
     @Retention(RetentionPolicy.SOURCE)
-    @MagicConstant(intValues = {LAYER_BACKGROUND, LAYER_BLOCKS, LAYER_ENTITIES, LAYER_GUI, LAYER_DEBUG})
+    @MagicConstant(intValues = {LAYER_BACKGROUND, LAYER_SUN, LAYER_SCENERY, LAYER_BLOCKS, LAYER_ENTITIES, LAYER_GUI, LAYER_DEBUG})
     public @interface Layer {}
 
     @Retention(RetentionPolicy.SOURCE)
     @MagicConstant(intValues = {BLENDING_NORMAL, BLENDING_PREMUL, BLENDING_DISABLE, BLENDING_ADD})
     public @interface Blending {}
 
-    // region PrimitiveType
     public static final byte PRIMITIVE_TYPE_TRIANGLES      = 0; // GL_TRIANGLES
     public static final byte PRIMITIVE_TYPE_TRIANGLE_STRIP = 1; // GL_TRIANGLE_STRIP
     public static final byte PRIMITIVE_TYPE_LINES          = 2; // GL_LINES
@@ -33,10 +31,12 @@ public final class Render {
 
     // region Layer
     public static final byte LAYER_BACKGROUND = 0;
-    public static final byte LAYER_BLOCKS     = 1;
-    public static final byte LAYER_ENTITIES   = 2;
-    public static final byte LAYER_GUI        = 3;
-    public static final byte LAYER_DEBUG      = 4;
+    public static final byte LAYER_SUN        = 1;
+    public static final byte LAYER_SCENERY    = 2;
+    public static final byte LAYER_BLOCKS     = 3;
+    public static final byte LAYER_ENTITIES   = 4;
+    public static final byte LAYER_GUI        = 5;
+    public static final byte LAYER_DEBUG      = 6;
     // endregion
 
     // region Blending

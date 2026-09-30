@@ -1,28 +1,30 @@
 package core.g2d;
 
-import core.Application;
-import core.assets.EventLoopExecutor;
-import org.jctools.queues.atomic.SpscAtomicArrayQueue;
-import org.lwjgl.opengl.GL;
-
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+
+import org.jctools.queues.atomic.MpmcAtomicArrayQueue;
+import org.lwjgl.opengl.GL;
+
+import core.Application;
+import core.assets.EventLoopExecutor;
+import core.graphic.effects.AirEffects;
 
 import static core.Global.app;
 import static core.Global.input;
 import static core.Window.glfwHandle;
 import static org.lwjgl.glfw.GLFW.*;
 import static org.lwjgl.opengl.GL11.glClearColor;
-import static org.lwjgl.opengl.GL46C.GL_COLOR_BUFFER_BIT;
-import static org.lwjgl.opengl.GL46C.glClear;
 import static org.lwjgl.opengl.GL11C.GL_RGBA;
 import static org.lwjgl.opengl.GL11C.GL_UNSIGNED_BYTE;
 import static org.lwjgl.opengl.GL11C.glReadPixels;
+import static org.lwjgl.opengl.GL46C.GL_COLOR_BUFFER_BIT;
+import static org.lwjgl.opengl.GL46C.glClear;
 
 public final class RenderThread extends Thread implements EventLoopExecutor {
-    private final SpscAtomicArrayQueue<Runnable> tasks = new SpscAtomicArrayQueue<>(64);
+    private final MpmcAtomicArrayQueue<Runnable> tasks = new MpmcAtomicArrayQueue<>(64);
 
     public RenderThread() {
         super("RenderThread");
@@ -58,9 +60,7 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
     }
 
     private void executePendingTasks() {
-        var queue = tasks;
-        if (!queue.isEmpty()) // в теории гонка, но не важно, гоняем каждый такт
-            queue.drain(Runnable::run);
+        tasks.drain(Runnable::run);
     }
 
     private int framerate = -1;
@@ -165,18 +165,28 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
                 var next = buffer.peek();
                 glClear(GL_COLOR_BUFFER_BIT);
                 try {
-                    core.graphic.effects.AirEffects.updateGpu();
+                    AirEffects.updateGpu();
                 } catch (Exception e) {
-                    Application.log.error(e);
+                    Application.log.error("AirEffects updateGpu failed", e);
                 }
 
-                core.graphic.effects.AirEffects.bind();
-                queue.submitCommandList(next);
-                core.graphic.effects.AirEffects.unbind();
-                try {
-                    core.graphic.effects.AirEffects.draw();
-                } catch (Exception e) {
-                    Application.log.error(e);
+                boolean hazeFbo = AirEffects.bind();
+                if (hazeFbo) {
+                    queue.submitWorld(next);
+                    AirEffects.unbind();
+                    try {
+                        AirEffects.draw();
+                    } catch (Exception e) {
+                        Application.log.error("AirEffects draw failed with haze", e);
+                    }
+                    queue.submitGui(next);
+                } else {
+                    queue.submitCommandList(next);
+                    try {
+                        AirEffects.draw();
+                    } catch (Exception e) {
+                        Application.log.error("AirEffects draw failed", e);
+                    }
                 }
                 glfwSwapBuffers(glfwHandle);
             } else {

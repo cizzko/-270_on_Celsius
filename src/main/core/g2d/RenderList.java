@@ -1,12 +1,14 @@
 package core.g2d;
 
-import core.pool.Poolable;
-import core.util.Disposable;
-import org.jetbrains.annotations.Nullable;
-
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+
+import org.jetbrains.annotations.Nullable;
+
+import core.Application;
+import core.pool.Poolable;
+import core.util.Disposable;
 
 import static core.g2d.Render.*;
 import static core.g2d.RenderItem.*;
@@ -66,6 +68,7 @@ public final class RenderList implements Poolable, Disposable {
     int currentDirection = 0;
 
     int itemCount, vertexCount;
+    boolean sorted;
 
     final long[] sortKeys;
     final MemorySegment items;
@@ -146,6 +149,7 @@ public final class RenderList implements Poolable, Disposable {
         currentDirection = 0;
         uniforms.clear();
         mesh.reset();
+        sorted = false;
     }
 
     public void addRectangle(int primitiveType, int rgba8888,
@@ -271,12 +275,12 @@ public final class RenderList implements Poolable, Disposable {
     }
 
     public void debug() {
-        if (log.isDebugEnabled()) {
-            log.debug("RenderList[{}]", id);
-            log.debug("Items        : {}/{}", itemCount, itemCapacity);
-            log.debug("Vertices     : {}/{}", vertexCount, vertexCapacity);
-            log.debug("RunCount     : {}", runCount);
-            log.debug("RunDirection : {}", currentDirection);
+        if (Application.log.isDebugEnabled()) {
+            Application.log.debug("RenderList[{}]", id);
+            Application.log.debug("Items        : {}/{}", itemCount, itemCapacity);
+            Application.log.debug("Vertices     : {}/{}", vertexCount, vertexCapacity);
+            Application.log.debug("RunCount     : {}", runCount);
+            Application.log.debug("RunDirection : {}", currentDirection);
         }
     }
 

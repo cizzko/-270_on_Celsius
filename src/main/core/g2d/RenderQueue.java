@@ -1,20 +1,22 @@
 package core.g2d;
 
-import core.Global;
-import core.gen.Uniforms;
-import core.pool.Pool;
-import core.util.Disposable;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.nio.IntBuffer;
+import java.util.Arrays;
+
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
+
 import org.intellij.lang.annotations.MagicConstant;
 import org.jetbrains.annotations.Nullable;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.system.MemoryUtil;
 
-import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
-import java.util.Arrays;
+import core.Application;
+import core.Global;
+import core.gen.Uniforms;
+import core.pool.Pool;
+import core.util.Disposable;
 
 import static core.g2d.Render.*;
 import static core.g2d.RenderItem.*;
@@ -25,8 +27,6 @@ import static java.lang.Math.max;
 import static org.lwjgl.opengl.GL46C.*;
 
 public final class RenderQueue implements Disposable {
-    static final Logger log = LogManager.getLogger();
-
     static final byte MAX_ID = Byte.MAX_VALUE;
 
     final Pool<RenderList> rlistAlloc;
@@ -52,7 +52,7 @@ public final class RenderQueue implements Disposable {
 
     public RenderQueue(int itemCount, int vertexCount) {
         this.rlistAlloc = new Pool<>(() -> {
-            var list = new RenderList(genId(), renderArena, itemCount, vertexCount);
+            RenderList list = new RenderList(genId(), renderArena, itemCount, vertexCount);
             created.add(list);
             return list;
         }, 10);
@@ -64,7 +64,7 @@ public final class RenderQueue implements Disposable {
         } else {
             int capedVertCount = max(USE_INDEXES ? 4 : 6, vertexCount);
             int quadCount = capedVertCount * VERTEX_PER_ITEM;
-            var indices  = MemoryUtil.memAllocInt(quadCount * VERTEX_PER_TRIANGLE);
+            IntBuffer indices = MemoryUtil.memAllocInt(quadCount * VERTEX_PER_TRIANGLE);
             for (int i = 0; i < quadCount; i++) {
                 int baseVertex = i * VERTEX_PER_ITEM;
                 indices.put(baseVertex);
@@ -82,8 +82,9 @@ public final class RenderQueue implements Disposable {
 
         reordered = renderArena.allocate(LAYOUT, itemCount);
 
-        var array = new RenderList[3] ;
+        RenderList[] array = new RenderList[3] ;
         for (int i = 0; i < array.length; i++) {
+            //todo мне передали что 'RenderList' used without 'try'-with-resources statement
             array[i] = allocRList(KIND_DYNAMIC);
         }
         buffer = new TripleBuffer(array);
@@ -98,7 +99,7 @@ public final class RenderQueue implements Disposable {
     }
 
     public RenderList allocRList(@MagicConstant(intValues = {KIND_STATIC, KIND_DYNAMIC}) byte kind) {
-        var rlist = switch (kind) {
+        RenderList rlist = switch (kind) {
             case KIND_STATIC -> rlistAlloc.create();
             case KIND_DYNAMIC -> rlistAlloc.obtain();
             default -> throw new IllegalArgumentException("Invalid kind: " + kind);
@@ -107,21 +108,50 @@ public final class RenderQueue implements Disposable {
         return rlist;
     }
 
-    void submitCommandList(RenderList rlist) {
-        for (var it = rlist; it != null; it = it.next) {
-            processRenderList(it);
+    public void submitCommandList(RenderList rlist) {
+        for (RenderList it = rlist; it != null; it = it.next) {
+            sortAndReorder(it);
+            drawRange(it, 0, it.itemCount);
         }
     }
 
-    private void processRenderList(RenderList rlist) {
-        if (rlist.isEmpty()) {
+    public void submitWorld(RenderList rlist) {
+        for (RenderList it = rlist; it != null; it = it.next) {
+            sortAndReorder(it);
+            int guiSplit = findGuiSplitIndex(it);
+            drawRange(it, 0, guiSplit);
+        }
+    }
+
+    public void submitGui(RenderList rlist) {
+        for (RenderList it = rlist; it != null; it = it.next) {
+            sortAndReorder(it);
+            int guiSplit = findGuiSplitIndex(it);
+            drawRange(it, guiSplit, it.itemCount);
+        }
+    }
+
+    private static int findGuiSplitIndex(RenderList rlist) {
+        int low = 0, high = rlist.itemCount;
+        long[] keys = rlist.sortKeys;
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (getLayer(keys[mid]) < Render.LAYER_GUI) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low;
+    }
+
+    private void sortAndReorder(RenderList rlist) {
+        if (rlist.isEmpty() || rlist.sorted) {
             return;
         }
 
-        var sortKeys = rlist.sortKeys;
-        var unorderedItems = rlist.items;
-        var vertices = rlist.vertices;
-        var mesh = rlist.mesh;
+        long[] sortKeys = rlist.sortKeys;
+        MemorySegment unorderedItems = rlist.items;
         int itemCount = rlist.itemCount;
 
         // Инварианты для компилятора
@@ -145,20 +175,34 @@ public final class RenderQueue implements Disposable {
             t = System.nanoTime() - t;
         }
 
-        var items = reordered;
-        for (int i = 0; i < itemCount; i++) {
-            long idx = sortKeys[i] & INDEX_MASK;
-            MemorySegment.copy(unorderedItems, idx * BYTE_SIZE, items, i * BYTE_SIZE, BYTE_SIZE);
-        }
-        // var items = unorderedItems;
+        rlist.sorted = true;
 
         if (Global.input.justPressed(GLFW.GLFW_KEY_F4)) {
             rlist.debug();
-            log.debug("TimeNS: {}", t);
-            log.debug("Type: {}", c == 0 ? "JDK" : "Radix");
+            Application.log.debug("TimeNS: {}", t);
+            Application.log.debug("Type: {}", c == 0 ? "JDK" : "Radix");
+        }
+    }
+
+    private void drawRange(RenderList rlist, int startIdx, int endIdx) {
+        if (rlist.isEmpty() || startIdx >= endIdx) {
+            return;
         }
 
-        var ebo = this.ebo;
+        long[] sortKeys = rlist.sortKeys;
+        MemorySegment unorderedItems = rlist.items;
+        MemorySegment vertices = rlist.vertices;
+        Mesh mesh = rlist.mesh;
+
+        MemorySegment items = reordered;
+        for (int i = startIdx; i < endIdx; i++) {
+            long idx = sortKeys[i] & INDEX_MASK;
+            MemorySegment.copy(unorderedItems, idx * BYTE_SIZE, items, i * BYTE_SIZE, BYTE_SIZE);
+        }
+
+        mesh.reset();
+
+        ElementBufferObject ebo = this.ebo;
 
         long prevSortKey = 0;
 
@@ -176,7 +220,7 @@ public final class RenderQueue implements Disposable {
 
         mesh.setVertexFormat(defaultShader.vertexFormat());
 
-        for (int ai = 0; ai < itemCount; ++ai) {
+        for (int ai = startIdx; ai < endIdx; ++ai) {
             long sortKey = sortKeys[ai];
 
             // long offset = getIndex(sortKey);
@@ -211,7 +255,7 @@ public final class RenderQueue implements Disposable {
                     setBlending(blending);
                 }
 
-                var shader = ResourceCache.shadersById[shaderId];
+                Shader shader = ResourceCache.shadersById[shaderId];
 
                 if (currentShaderId != shaderId) {
                     shader.use();
@@ -220,7 +264,7 @@ public final class RenderQueue implements Disposable {
                 mesh.setVertexFormat(shader.vertexFormat);
 
                 if (currentUblock != ublock) {
-                    var block = rlist.uniforms.blockSet.id2blocks[ublock];
+                    UniformBuffer.Block block = rlist.uniforms.blockSet.id2blocks[ublock];
                     block.setTo(shader);
                 }
 

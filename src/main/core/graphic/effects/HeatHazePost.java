@@ -2,9 +2,12 @@ package core.graphic.effects;
 
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
+
 import org.lwjgl.BufferUtils;
 import org.lwjgl.system.MemoryStack;
 
+import core.PlayGameScene;
+import core.Time;
 import core.World.TemperatureMap;
 import core.content.blocks.Block;
 import core.g2d.Fbo;
@@ -14,6 +17,7 @@ import core.math.Rectangle;
 import core.util.Disposable;
 
 import static core.Global.camera;
+import static core.Global.gameScene;
 import static core.Global.input;
 import static core.Global.player;
 import static core.Global.world;
@@ -59,6 +63,9 @@ public final class HeatHazePost implements Disposable {
 
     public boolean active() {
         if (!enabled) {
+            return false;
+        }
+        if (!(gameScene instanceof PlayGameScene)) {
             return false;
         }
         if (player == null || world == null) {
@@ -297,10 +304,11 @@ public final class HeatHazePost implements Disposable {
     }
 
     public void updateCpu(float dt) {
-        if (!enabled) {
+        if (!enabled || !(gameScene instanceof PlayGameScene)) {
+            active = false;
             return;
         }
-        elapsed += dt / core.Time.ONE_SECOND;
+        elapsed += dt / Time.ONE_SECOND;
         active = false;
         if (player == null || world == null) {
             return;
@@ -335,8 +343,7 @@ public final class HeatHazePost implements Disposable {
             holdData = new float[w * h];
         }
 
-        float dtSeconds = dt / core.Time.ONE_SECOND;
-        float holdDecay = (float) Math.exp(-dtSeconds / HOLD_TAU_SECONDS);
+        float holdDecay = (float) Math.exp(-(dt / Time.ONE_SECOND) / HOLD_TAU_SECONDS);
 
         boolean any = false;
         int idx = 0;
@@ -350,23 +357,15 @@ public final class HeatHazePost implements Disposable {
                     Block.Type cellType = world.getBlockType(bx, by);
                     if (cellType == Block.Type.GAS || cellType == Block.Type.WALKABLE) {
                         float rate = Math.abs(TemperatureMap.getTempChangeRate(bx, by));
-                        float byRate = rate <= RATE_LOW
-                                ? 0f
-                                : Math.min((rate - RATE_LOW) / (RATE_HIGH - RATE_LOW), 1f);
                         float cellTemp = TemperatureMap.getTempSnapshotCell(bx, by);
-                        float byTemp = cellTemp <= HEMPM_FLOOR_TEMP
-                                ? 0f
-                                : Math.min((cellTemp - HEMPM_FLOOR_TEMP) / 300f, 1f);
-                        intensity = Math.max(byRate, byTemp);
+
+                        intensity = Math.max(rate <= RATE_LOW ? 0f : Math.min((rate - RATE_LOW) / (RATE_HIGH - RATE_LOW), 1f), cellTemp <= HEMPM_FLOOR_TEMP ? 0f : Math.min((cellTemp - HEMPM_FLOOR_TEMP) / 300f, 1f));
                     }
                 }
                 float held = holdData[idx] * holdDecay;
-                if (intensity > held) {
-                    holdData[idx] = intensity;
-                } else {
-                    holdData[idx] = held;
-                }
+                holdData[idx] = Math.max(intensity, held);
                 rateData[idx] = holdData[idx];
+
                 if (rateData[idx] > VIS_CUT) {
                     any = true;
                 }
