@@ -292,54 +292,6 @@ public class Debug {
 //        });
 //    }
 
-    public static void saveWindForce(String name, BatchScope scope) {
-        float[] localVx = TemperatureMap.getVx().clone();
-        float[] localVy = TemperatureMap.getVy().clone();
-
-        saveTempData(name, scope, (x, y) -> {
-            if (TemperatureMap.isFluidBoundary(x, y)) {
-                return (255 << 24);
-            }
-
-            int idx = TemperatureMap.pos2index(x, y);
-            float cvx = localVx[idx];
-            float cvy = localVy[idx];
-            float forceSq = cvx * cvx + cvy * cvy;
-
-            float force = (float) Math.cbrt(Math.sqrt(forceSq)) * 0.1f;
-            return (255 << 24) | ((int) Math.clamp((force) * 255f, 0, 255) << 8);
-        });
-    }
-
-    public static void saveWindDirection(String name, BatchScope scope) {
-        float[] localVx = TemperatureMap.getVx().clone();
-        float[] localVy = TemperatureMap.getVy().clone();
-
-        saveTempData(name, scope, (x, y) -> {
-            if (TemperatureMap.isFluidBoundary(x, y)) {
-                return (255 << 24);
-            }
-
-            int idx = TemperatureMap.pos2index(x, y);
-            float cvx = localVx[idx];
-            float cvy = localVy[idx];
-
-            float degrees = (float) Math.toDegrees(Math.atan2(cvy, cvx));
-            if (degrees < 0.0f) {
-                degrees += 360.0f;
-            }
-            if (degrees > 180.0f) {
-                degrees -= 180.0f;
-            }
-
-            float factor = degrees / 180.0f;
-            int r = (int) (factor * 255f);
-            int b = (int) ((1f - factor) * 255f);
-
-            return (255 << 24) | (r << 16) | b;
-        });
-    }
-
     public static void debugHotKeys() {
         if (debugLevel < 2) {
             return;

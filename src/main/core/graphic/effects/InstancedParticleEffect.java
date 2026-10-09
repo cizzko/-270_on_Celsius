@@ -27,9 +27,9 @@ public abstract class InstancedParticleEffect extends ParticleEffect {
     private final FloatBuffer cpuData;
     private final FloatBuffer gpuData;
     private final float[] gpuScratch;
-    private volatile FloatBuffer publishedData;
+    private float[] publishedData = new float[0];
     private volatile int publishedCount;
-    private ParticleType type;
+    private volatile ParticleType type;
     private volatile boolean gpuFailed;
     private boolean gpuFailedLogged;
     private float elapsed;
@@ -43,17 +43,6 @@ public abstract class InstancedParticleEffect extends ParticleEffect {
     }
 
     protected abstract ParticleType createType();
-
-    protected ParticleType type() {
-        if (!Global.app.isMainThread()) {
-            throw new IllegalStateException("Async particle type access");
-        }
-        if (type == null) {
-            type = createType();
-            type.buffer.setupInstanceAttribs(instanceFormat());
-        }
-        return type;
-    }
 
     private static VertexFormat instanceFormat() {
         VertexAttribute.Type f = VertexAttribute.Type.FLOAT;
@@ -77,7 +66,6 @@ public abstract class InstancedParticleEffect extends ParticleEffect {
             setActive(false);
             return;
         }
-        type();
         super.update(dt);
         collectInstances();
     }
@@ -91,29 +79,43 @@ public abstract class InstancedParticleEffect extends ParticleEffect {
                 n++;
             }
         }
-        cpuData.flip();
-        publishedData = cpuData;
+        int floats = n * ParticleType.SPHERE_FLOATS;
+        cpuData.limit(floats);
+        cpuData.position(0);
+        if (publishedData.length < floats) {
+            publishedData = new float[floats];
+        }
+        cpuData.get(0, publishedData, 0, floats);
         publishedCount = n;
     }
 
     @Override
     public void draw() {
         int n = publishedCount;
-        FloatBuffer src = publishedData;
-        if (n <= 0 || src == null) {
+        if (n <= 0) {
             return;
         }
         ParticleType t = type;
         if (t == null) {
-            failGpu("Particle type not created on main thread: " + getClass().getSimpleName(), null);
-            return;
+            if (!Global.renderThread.isRenderThread()) {
+                return;
+            }
+            synchronized (this) {
+                t = type;
+                if (t == null) {
+                    t = createType();
+                    t.buffer.setupInstanceAttribs(instanceFormat());
+                    type = t;
+                }
+            }
         }
         try {
             int floats = n * ParticleType.SPHERE_FLOATS;
             gpuData.clear();
-            src.get(gpuScratch, 0, floats);
+            System.arraycopy(publishedData, 0, gpuScratch, 0, floats);
             gpuData.put(gpuScratch, 0, floats);
-            gpuData.flip();
+            gpuData.limit(floats);
+            gpuData.position(0);
             t.buffer.uploadInstances(gpuData, n);
 
             GpuInstancedShader sh = t.shader;

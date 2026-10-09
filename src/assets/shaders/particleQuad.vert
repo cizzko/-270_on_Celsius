@@ -14,7 +14,7 @@ uniform float u_time;
 out vec2 v_uv;
 out float v_alpha;
 out float v_pulse;
-out vec4 v_color;
+flat out vec4 v_color;
 
 void main() {
     float c = cos(a_angle);

@@ -60,7 +60,7 @@ public class ChestEntity extends BaseBlockEntity<Chest> {
             var worldPos = input.mouseWorldPos();
 
             if (worldPos.x > x - MENU_X_OFFSET && worldPos.x < x + toWorld(109) &&
-                         worldPos.x > y + MENU_Y_OFFSET && worldPos.y < y + toWorld(218)) {
+                         worldPos.y > y + MENU_Y_OFFSET && worldPos.y < y + toWorld(218)) {
                 Point2i underMouse = getItemUnderMouse();
                 if (inBounds(underMouse.x, underMouse.y) && getStorage()[underMouse.x][underMouse.y] != null) {
                     draggedCell = underMouse;
@@ -157,7 +157,7 @@ public class ChestEntity extends BaseBlockEntity<Chest> {
     private Point2i getItemUnderMouse() {
         var worldPos = input.mouseWorldPos();
         return new Point2i(
-                toBlock((worldPos.y - (x - MENU_X_OFFSET)) / CELL_SIZE),
+                toBlock((worldPos.x - (x - MENU_X_OFFSET)) / CELL_SIZE),
                 toBlock((worldPos.y - (y + MENU_Y_OFFSET)) / CELL_SIZE));
     }
 }

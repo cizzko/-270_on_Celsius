@@ -124,16 +124,19 @@ public final class RenderList implements Poolable, Disposable {
 
     public RenderList checkSpace(int itemCount, int vertexCount) {
         if (!hasSpace(itemCount, vertexCount)) {
-            var n = next;
-            var newRList = queue.allocRList(kind);
+            RenderList n = next;
+            RenderList newRList = queue.allocRList(kind);
+            newRList.clear();
+            newRList.next = null;
+            newRList.prev = n;
+
             if (n == null) {
-                next = n = newRList;
+                next = newRList;
             } else {
-                newRList.prev = n;
-                n.next = n = newRList;
+                n.next = newRList;
             }
             assert false; // TODO планируют упростить
-            return n;
+            return newRList;
         }
         return this;
     }

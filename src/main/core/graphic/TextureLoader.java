@@ -22,38 +22,26 @@ public final class TextureLoader {
         int width = image.getWidth();
         int height = image.getHeight();
 
+        int[] pixels = new int[width * height];
+        image.getRGB(0, 0, width, height, pixels, 0, width);
+
+        return decodeArgbPixels(pixels, width, height);
+    }
+
+    public static BitMap decodeArgbPixels(int[] argbPixels, int width, int height) {
         short wU16 = MathUtil.toShortExact(width);
         short wV16 = MathUtil.toShortExact(height);
 
-        var pixels = new int[width * height];
-        image.getRGB(0, 0, width, height, pixels, 0, width);
-
         long byteSize = (long)width * height * Integer.BYTES;
         long ptr = MemoryUtil.nmemAlignedAllocChecked(Integer.BYTES, byteSize);
-        var segment = MemorySegment.ofAddress(ptr)
+        MemorySegment segment = MemorySegment.ofAddress(ptr)
                 .reinterpret(byteSize);
 
-        int glFormat;
-        int glType;
-
-        for (int y = 0; y < height; y++) {
-            int line = y * width;
-            for (int x = 0; x < width; x++) {
-                int idx = line + x;
-                int argb = pixels[idx];
-                segment.setAtIndex(ValueLayout.JAVA_INT, idx,
-                        Integer.reverseBytes(Color.argbToRgba8888(argb)));
-            }
+        int pixelCount = width * height;
+        for (int idx = 0; idx < pixelCount; idx++) {
+            segment.setAtIndex(ValueLayout.JAVA_INT, idx, Integer.reverseBytes(Color.argbToRgba8888(argbPixels[idx])));
         }
 
-        if (imageType == BufferedImage.TYPE_INT_ARGB) {
-            glFormat = GL_RGBA;
-            glType = GL_UNSIGNED_INT_8_8_8_8_REV;
-        } else {
-            glFormat = GL_RGBA;
-            glType = GL_UNSIGNED_INT_8_8_8_8_REV;
-        }
-
-        return new BitMap(wU16, wV16, segment, glFormat, glType);
+        return new BitMap(wU16, wV16, segment, GL_RGBA, GL_UNSIGNED_INT_8_8_8_8_REV);
     }
 }

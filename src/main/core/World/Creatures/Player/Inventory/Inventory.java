@@ -21,13 +21,18 @@ import core.WorldPart;
 import core.content.ItemStack;
 import core.content.blocks.Block;
 import core.content.creatures.ItemEntity;
+import core.content.creatures.PlayerEntity;
 import core.content.entity.comp.InventoryComponent;
 import core.content.items.Item;
 import core.content.items.ItemBlock;
 import core.g2d.Atlas;
 import core.g2d.StackfulRender;
+import core.graphic.ShadowMap;
 import core.graphic.WorldDrawing;
 import core.math.Point2i;
+import core.math.TmpShapes;
+import core.math.Vector2d;
+import core.math.Vector2f;
 import core.util.Config;
 
 import static core.Global.*;
@@ -51,6 +56,7 @@ public class Inventory {
     private static final int SEARCH_RADIUS = 20;
     private static final float FOLLOW_SPEED = 0.1f;
     private static final float LEAVE_SPEED = 0.1f;
+
     private static final float MAX_HOLD_DISTANCE = 10f;
     private static final int MAX_PLACEMENT_VERTICAL = 15;
     private static final int MAX_PLACEMENT_HORIZONTAL = 20;
@@ -83,7 +89,12 @@ public class Inventory {
     private static int dragIdx = -1;
     private static boolean dragMoved = false;
     private static float dragStartX = 0, dragStartY = 0;
+    private static double dragGrabX = 0, dragGrabY = 0;
     private static final Point2i dragFrom = new Point2i();
+
+    static {
+        ShadowMap.setDynamicLightProvider(out -> splatLinkLight(out));
+    }
 
     public static void update() {
         if (frozen) {
@@ -116,7 +127,6 @@ public class Inventory {
         if (input.justClicked(GLFW_MOUSE_BUTTON_LEFT)) {
             int i = entityAtMouse();
             if (i >= 0) {
-                previewClick(i);
                 startDrag(i);
             }
         }
@@ -222,6 +232,7 @@ public class Inventory {
         public int dragIdx = -1;
         public boolean dragMoved;
         public float dragStartX, dragStartY;
+        public double dragGrabX, dragGrabY;
         public int dragFromX, dragFromY;
         public Map<String, Integer> pinned = new HashMap<>();
         public Map<String, Point2i> relCell = new HashMap<>();
@@ -240,6 +251,8 @@ public class Inventory {
         s.dragMoved = dragMoved;
         s.dragStartX = dragStartX;
         s.dragStartY = dragStartY;
+        s.dragGrabX = dragGrabX;
+        s.dragGrabY = dragGrabY;
         s.dragFromX = dragFrom.x;
         s.dragFromY = dragFrom.y;
         s.pinned.putAll(pinned);
@@ -265,6 +278,8 @@ public class Inventory {
             dragMoved = s.dragMoved;
             dragStartX = s.dragStartX;
             dragStartY = s.dragStartY;
+            dragGrabX = s.dragGrabX;
+            dragGrabY = s.dragGrabY;
             dragFrom.set(s.dragFromX, s.dragFromY);
             if (dragIdx < 0 || dragIdx >= activeEntities.size()) {
                 resetDrag();
@@ -543,7 +558,7 @@ public class Inventory {
                 removeActive(i);
                 continue;
             }
-            if (i == dragIdx && dragMoved) {
+            if (i == dragIdx) {
                 continue;
             }
             a.spawnTicks++;
@@ -638,13 +653,13 @@ public class Inventory {
     }
 
     private static void reassignTargets() {
-        Map<String, Integer> activeByKey = new HashMap<>();
+        Map<String, Queue<Integer>> activeByKey = new HashMap<>();
         for (int i = 0; i < activeEntities.size(); i++) {
             ActiveEntity a = activeEntities.get(i);
             if (a.leaving) {
                 continue;
             }
-            activeByKey.put(a.entity.itemStack.item().key, i);
+            activeByKey.computeIfAbsent(a.entity.itemStack.item().key, k -> new ArrayDeque<>()).add(i);
         }
 
         Map<String, Point2i> targetByKey = new HashMap<>();
@@ -668,9 +683,9 @@ public class Inventory {
             int itemIdx = display.get(i);
             Point2i target = targets.get(i);
             String key = allItems.get(itemIdx).item().key;
-            Integer activeIdx = activeByKey.get(key);
-            if (activeIdx != null && !activeEntities.get(activeIdx).leaving) {
-                ActiveEntity a = activeEntities.get(activeIdx);
+            ActiveEntity a = takeActive(activeByKey.get(key));
+
+            if (a != null) {
                 a.itemIndex = itemIdx;
                 a.target = target;
                 a.entering = false;
@@ -679,6 +694,16 @@ public class Inventory {
             }
         }
         updateSelection();
+    }
+
+    private static ActiveEntity takeActive(Queue<Integer> candidates) {
+        while (candidates != null && !candidates.isEmpty()) {
+            ActiveEntity a = activeEntities.get(candidates.poll());
+            if (!a.leaving) {
+                return a;
+            }
+        }
+        return null;
     }
 
     private static int countStacks() {
@@ -695,12 +720,7 @@ public class Inventory {
     }
 
     private static void refresh() {
-        clearActive();
-        for (int i = 0; i < display.size(); i++) {
-            int itemIdx = display.get(i);
-            Point2i target = targets.get(i);
-            addActive(createPreview(allItems.get(itemIdx), target), itemIdx, target, false, false);
-        }
+        reassignTargets();
     }
 
     private static void removeActive(int index) {
@@ -710,6 +730,11 @@ public class Inventory {
     private static void updateSelection() {
         for (ActiveEntity a : activeEntities) {
             ItemEntity ent = a.entity;
+            if (a.itemIndex < 0 || a.itemIndex >= allItems.size()) {
+                ent.selected = false;
+                ent.pinned = false;
+                continue;
+            }
             boolean selected = false;
             if (player.hasItemInHand() && !a.leaving && !a.entering) {
                 Point2i slot = allSlots.get(a.itemIndex);
@@ -914,8 +939,14 @@ public class Inventory {
         dragMoved = false;
         dragStartX = input.mousePos().x;
         dragStartY = input.mousePos().y;
+
         Point2i t = activeEntities.get(entityIndex).target;
         dragFrom.set(t.x, t.y);
+
+        Vector2d mw = input.mouseWorldPos();
+        ItemEntity ent = activeEntities.get(entityIndex).entity;
+        dragGrabX = ent.x() - mw.x;
+        dragGrabY = ent.y() - mw.y;
     }
 
     private static void dragMove() {
@@ -936,7 +967,7 @@ public class Inventory {
         if (dragMoved) {
             var mw = input.mouseWorldPos();
             ItemEntity ent = activeEntities.get(idx).entity;
-            ent.setPosition(mw.x, mw.y);
+            ent.setPosition(mw.x + dragGrabX, mw.y + dragGrabY);
             ent.updateLastPosition();
         }
     }
@@ -948,27 +979,21 @@ public class Inventory {
             return;
         }
         if (!dragMoved) {
+            previewClick(idx);
             resetDrag();
             return;
         }
 
         int fromItemIdx = activeEntities.get(idx).itemIndex;
-        Point2i mbp = input.mouseBlockPos();
-
-        int toEntity = entityAtCell(mbp.x, mbp.y);
-        if (toEntity >= 0) {
-            swap(fromItemIdx, activeEntities.get(toEntity).itemIndex, toEntity);
-            resetDrag();
-            return;
+        if (dropsOnRelease()) {
+            drop(fromItemIdx, idx);
+        } else {
+            Point2i mbp = input.mouseBlockPos();
+            int toEntity = entityAtCell(mbp.x, mbp.y);
+            if (toEntity >= 0) {
+                swap(fromItemIdx, activeEntities.get(toEntity).itemIndex, toEntity);
+            }
         }
-
-        var mw = input.mouseWorldPos();
-        if (inSafeZone(mw.x, mw.y)) {
-            resetDrag();
-            return;
-        }
-
-        drop(fromItemIdx, idx);
         resetDrag();
     }
 
@@ -976,6 +1001,28 @@ public class Inventory {
         dragIdx = -1;
         dragMoved = false;
         player.resetDraggingItem();
+    }
+
+    public static boolean isDragged(ItemEntity ent) {
+        int idx = dragIdx;
+        return idx >= 0 && idx < activeEntities.size() && activeEntities.get(idx).entity == ent;
+    }
+
+    private static boolean dropsOnRelease() {
+        if (!dragMoved) {
+            return false;
+        }
+        Point2i mbp = input.mouseBlockPos();
+        if (entityAtCell(mbp.x, mbp.y) >= 0) {
+            return false;
+        }
+        Vector2d mw = input.mouseWorldPos();
+
+        return !inSafeZone(mw.x, mw.y);
+    }
+
+    public static boolean isDraggingOutside() {
+        return dropsOnRelease();
     }
 
     private static void swap(int fromItemIdx, int toItemIdx, int toEntIdx) {
@@ -1072,6 +1119,22 @@ public class Inventory {
         reconcile();
         updateActive();
         updateSelection();
+    }
+
+    public static void splatLinkLight(ShadowMap.Emitter out) {
+        if (!inventoryOpen) {
+            return;
+        }
+        PlayerEntity pl = player;
+        if (pl == null) {
+            return;
+        }
+        for (ActiveEntity a : activeEntities) {
+            if (a.leaving) {
+                continue;
+            }
+            a.entity.splatLinkLight(out, pl);
+        }
     }
 
     public static void draw() { }

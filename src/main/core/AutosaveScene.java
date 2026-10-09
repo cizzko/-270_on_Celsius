@@ -19,6 +19,7 @@ public final class AutosaveScene {
     private static final float HOLD_DELAY = 3.0f;
     private static final float MAX_TOTAL_TIME = 20f;
     private static final float SAVE_FINISH_TIMEOUT = 2.0f;
+    private static final float CLOSE_SETTLE_DELAY = 0.2f;
 
     private final PlayGameScene scene;
     private final Cassette cassette = new Cassette();
@@ -32,6 +33,7 @@ public final class AutosaveScene {
     private volatile BooleanSupplier saveAction;
     private float holdStartTime = -1f;
     private float waitTailStartTime = -1f;
+    private float closeDoneStartTime = -1f;
     private float failShakeStartTime = -1f;
     private float failExplodedStartTime = -1f;
     private volatile boolean saveFinished = false;
@@ -79,6 +81,7 @@ public final class AutosaveScene {
         time = 0;
         holdStartTime = -1f;
         waitTailStartTime = -1f;
+        closeDoneStartTime = -1f;
         failShakeStartTime = -1f;
         failExplodedStartTime = -1f;
         saved = false;
@@ -191,7 +194,11 @@ public final class AutosaveScene {
                 }
                 break;
             case CLOSE:
-                if (cassette.isClosingDone()) {
+                if (closeDoneStartTime < 0f) {
+                    if (cassette.isClosingDone()) {
+                        closeDoneStartTime = time;
+                    }
+                } else if ((time - closeDoneStartTime) >= CLOSE_SETTLE_DELAY * Time.ONE_SECOND) {
                     cassette.startEnter(homeX, homeY, ENTER_TIME * Time.ONE_SECOND);
                     stage = Stage.ENTER;
                 }
@@ -248,6 +255,7 @@ public final class AutosaveScene {
         time = 0;
         holdStartTime = -1f;
         waitTailStartTime = -1f;
+        closeDoneStartTime = -1f;
         failShakeStartTime = -1f;
         failExplodedStartTime = -1f;
         saved = false;

@@ -6,9 +6,8 @@ public final class SuctionParticle extends SphereParticle {
     public float targetX, targetY;
     public float accel;
 
-    public static final float MAX_SPEED = 24f;
+    public static final float MAX_SPEED = 64f;
     public static final float KILL_RADIUS = 0.05f;
-    public static final float SAFETY_TIMEOUT = 2.5f;
 
     private float age;
 
@@ -58,10 +57,6 @@ public final class SuctionParticle extends SphereParticle {
         pos.y += vel.y * dt;
 
         age += dt;
-        if (age > SAFETY_TIMEOUT) {
-            alive = false;
-            return;
-        }
 
         alpha = Math.min(1f, age / 0.1f) * Math.min(1f, dist / 0.2f);
     }

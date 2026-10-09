@@ -1,8 +1,7 @@
 package core.g2d;
 
-import java.awt.Graphics2D;
-import java.awt.image.BufferedImage;
 import java.io.InputStream;
+import java.util.Arrays;
 import java.util.Iterator;
 
 import javax.imageio.ImageIO;
@@ -49,15 +48,14 @@ public final class GifAnimation implements Disposable {
                 reader.setInput(stream);
                 int count = reader.getNumImages(true);
                 FrameData[] result = new FrameData[count];
+                int canvasWidth = reader.getWidth(0);
+                int canvasHeight = reader.getHeight(0);
+                int pixelCount = canvasWidth * canvasHeight;
+                int[] canvas = new int[pixelCount];
 
                 for (int i = 0; i < count; i++) {
-                    BufferedImage raw = reader.read(i);
-                    BufferedImage converted = new BufferedImage(raw.getWidth(), raw.getHeight(), BufferedImage.TYPE_INT_ARGB);
-                    Graphics2D g = converted.createGraphics();
-                    g.drawImage(raw, 0, 0, null);
-                    g.dispose();
-
                     float delaySec = 0.1f;
+                    Disposal disposal = Disposal.NONE;
                     try {
                         IIOMetadata meta = reader.getImageMetadata(i);
                         if (meta != null) {
@@ -74,18 +72,61 @@ public final class GifAnimation implements Disposable {
                                             delaySec = cs * 0.01f;
                                         }
                                     }
+                                    disposal = Disposal.parse(node.getAttribute("disposalMethod"));
                                 }
                             }
                         }
                     } catch (Exception ignored) {}
 
-                    BitMap bitMap = TextureLoader.decodeImage(converted);
+                    int[] saved = disposal == Disposal.RESTORE_TO_PREVIOUS ? canvas.clone() : null;
+
+                    int[] frame = new int[pixelCount];
+                    reader.read(i).getRGB(0, 0, canvasWidth, canvasHeight, frame, 0, canvasWidth);
+                    composite(canvas, frame);
+
+                    BitMap bitMap = TextureLoader.decodeArgbPixels(canvas.clone(), canvasWidth, canvasHeight);
                     result[i] = new FrameData(bitMap, delaySec);
+
+                    switch (disposal) {
+                        case RESTORE_TO_BACKGROUND -> Arrays.fill(canvas, 0);
+                        case RESTORE_TO_PREVIOUS -> System.arraycopy(saved, 0, canvas, 0, pixelCount);
+                        default -> { }
+                    }
                 }
                 return result;
             } finally {
                 reader.dispose();
             }
+        }
+    }
+
+    private static void composite(int[] canvas, int[] frame) {
+        for (int idx = 0; idx < canvas.length; idx++) {
+            int src = frame[idx];
+            int srcAlpha = src >>> 24;
+            if (srcAlpha == 0) {
+                continue;
+            }
+            int dst = canvas[idx];
+            if (srcAlpha == 255) {
+                canvas[idx] = src;
+                continue;
+            }
+            float srcA = srcAlpha / 255f;
+            float dstA = (dst >>> 24) / 255f;
+            float outA = srcA + dstA * (1f - srcA);
+            if (outA <= 0f) {
+                canvas[idx] = 0;
+                continue;
+            }
+            float invOutA = 1f / outA;
+            float srcWeight = srcA * invOutA;
+            float dstWeight = dstA * (1f - srcA) * invOutA;
+
+            canvas[idx] = (Math.min(255, (int) (outA * 255f + 0.5f)) << 24)
+                    | (Math.min(255, (int) (((src >> 16 & 0xFF) * srcWeight + (dst >> 16 & 0xFF) * dstWeight) + 0.5f)) << 16)
+                    | (Math.min(255, (int) (((src >> 8 & 0xFF) * srcWeight + (dst >> 8 & 0xFF) * dstWeight) + 0.5f)) << 8)
+                    | Math.min(255, (int) (((src & 0xFF) * srcWeight + (dst & 0xFF) * dstWeight) + 0.5f));
         }
     }
 
@@ -214,6 +255,22 @@ public final class GifAnimation implements Disposable {
             if (t != null) {
                 t.close();
             }
+        }
+    }
+
+    private enum Disposal {
+        NONE, DO_NOT_DISPOSE, RESTORE_TO_BACKGROUND, RESTORE_TO_PREVIOUS;
+
+        private static Disposal parse(String value) {
+            if (value == null) {
+                return NONE;
+            }
+            return switch (value) {
+                case "restoreToBackgroundColor" -> RESTORE_TO_BACKGROUND;
+                case "restoreToPrevious" -> RESTORE_TO_PREVIOUS;
+                case "doNotDispose" -> DO_NOT_DISPOSE;
+                default -> NONE;
+            };
         }
     }
 }

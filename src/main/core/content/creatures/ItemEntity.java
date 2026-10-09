@@ -9,12 +9,15 @@ import core.content.entity.comp.InventoryComponent;
 import core.content.entity.comp.PhysicalBody;
 import core.content.entity.LivingEntity;
 import core.g2d.Fill;
+import core.g2d.Lines;
+import core.g2d.Render;
 import core.g2d.StackfulRender;
 import core.graphic.Color;
 import core.graphic.ShadowMap;
 import core.graphic.WorldDrawing;
 import core.math.AABB;
 import core.math.TmpShapes;
+import core.math.Vector2d;
 import core.math.Vector2f;
 import core.util.Debug;
 
@@ -25,7 +28,7 @@ public final class ItemEntity implements LivingEntity {
     public static final int ITEM_DROPPED_SIZE   = 32; // пиксели
     public static final int MOVE_DST            = 3;  // блоки
 
-    private static final byte FLAG_DEAD = 1 << 0;
+    private static final byte FLAG_DEAD = 1;
 
     public short id;
     public long flags;
@@ -39,6 +42,7 @@ public final class ItemEntity implements LivingEntity {
     public boolean pinned;
 
     public float hp, phase;
+    private float bendPhase;
     private final Vector2f velocity = new Vector2f();
     private final Vector2f acceleration = new Vector2f();
 
@@ -77,13 +81,14 @@ public final class ItemEntity implements LivingEntity {
     }
 
     public CollisionResult onCollide(PhysicalBody them) {
+        if (preview) {
+            return CollisionResult.WALKTHROUGH;
+        }
         if (them instanceof InventoryComponent comp) {
             comp.addItem(itemStack);
             remove();
-        } else if (them instanceof ItemEntity other &&
-                   other.itemStack.isSame(itemStack)) {
-            if (itemStack.count() > other.itemStack.count() &&
-                        itemStack.merge(other.itemStack) > 0) {
+        } else if (them instanceof ItemEntity other && other.itemStack.isSame(itemStack)) {
+            if (itemStack.count() > other.itemStack.count() && itemStack.merge(other.itemStack) > 0) {
                 other.remove();
             } else {
                 if (other.itemStack.merge(itemStack) > 0) {
@@ -169,7 +174,7 @@ public final class ItemEntity implements LivingEntity {
 
     @Override
     public boolean isVisible(AABB viewport) {
-        return viewport.overlaps(x, y, x + width(), y + height());
+        return viewport.overlaps(drawX(), drawY(), drawX() + width(), drawY() + height());
     }
 
     public float bobOffset() {
@@ -180,27 +185,189 @@ public final class ItemEntity implements LivingEntity {
         return amplitude * 0.5f * (1f - (float) Math.cos(2f * Math.PI * frequency * tSeconds));
     }
 
+    private static final int LINK_BEND_SEGMENTS = 24;
+    private static final float[] LINK_BEND_POINTS = new float[(LINK_BEND_SEGMENTS + 1) * 2], LINK_BEND_NORMALS = new float[LINK_BEND_SEGMENTS * 2];
+
+    private static float smoothstep01(float x) {
+        float t = Math.min(1f, Math.max(0f, x));
+        return t * t * (3f - 2f * t);
+    }
+
+    private static float linkEndTo(float x0, float y0, float itemX, float itemY, float half, float maxEnd) {
+        float dx = itemX - x0;
+        float dy = itemY - y0;
+        float len = (float) Math.hypot(dx, dy);
+        if (len <= 0.01f) {
+            return 0f;
+        }
+        float ux = dx / len;
+        float uy = dy / len;
+        float end = Math.min(len - Math.min(half / Math.max(Math.abs(ux), 1e-4f),
+                half / Math.max(Math.abs(uy), 1e-4f)), maxEnd);
+        if (end <= 0.01f) {
+            return 0f;
+        }
+        TmpShapes.v1f.set(x0 + ux * end, y0 + uy * end);
+        return end;
+    }
+
+    private boolean linkBroken() {
+        return Inventory.isDragged(this) && Inventory.isDraggingOutside();
+    }
+
+    private static Vector2d linkStart(PlayerEntity pl) {
+        pl.hitboxTo(TmpShapes.aabb1);
+        return TmpShapes.v1d.set(TmpShapes.aabb1.centerX() - toWorld(15f),
+                TmpShapes.aabb1.centerY() - toWorld(7f));
+    }
+
+    //todo почитабельнее
+    private void drawPlayerLink(float itemX, float itemY, float halfSize) {
+        if (player == null) {
+            return;
+        }
+        Vector2f center = camera.relativize(linkStart(player));
+        float x0 = center.x;
+        float y0 = center.y;
+        float end = linkEndTo(x0, y0, itemX, itemY, halfSize, linkBroken() ? toWorld(18f) : Float.MAX_VALUE);
+        if (end <= 0.01f) {
+            return;
+        }
+
+        float distPx = toPixels((float) Math.hypot(itemX - x0, itemY - y0));
+        int segs = (int) Math.min(LINK_BEND_SEGMENTS, Math.max(1f, distPx / 14f));
+        bendPhase += Time.delta * (0.4f / Time.ONE_SECOND) * (1f + smoothstep01(distPx / 150f) * 2f);
+        if (bendPhase >= (float) (Math.PI * 2)) {
+            bendPhase -= (float) (Math.PI * 2);
+        }
+        float seed = id() * 0.61803399f;
+        float dirX = (TmpShapes.v1f.x - x0) / end;
+        float dirY = (TmpShapes.v1f.y - y0) / end;
+        float arcW = smoothstep01((distPx - 25f) / (150f - 25f)) * smoothstep01(Math.abs(dirX));
+        float arcAmp = Math.min(end * 0.07f, toWorld(14f)) * arcW;
+        float noiseAmp = toWorld(1.5f) * (1f - 0.9f * arcW);
+
+        for (int i = 0; i <= segs; i++) {
+            float t = (float) i / segs;
+            float hump = 4f * t * (1f - t);
+            float offNoise = hump * noiseAmp * ((float) Math.sin(1.6f * t * (float) (Math.PI * 2) + seed + bendPhase) + 0.4f * (float) Math.sin(3.1f * t * (float) (Math.PI * 2) + seed * 1.7f + bendPhase));
+
+            LINK_BEND_POINTS[i * 2] = x0 + dirX * end * t - dirY * offNoise;
+            LINK_BEND_POINTS[i * 2 + 1] = y0 + dirY * end * t + dirX * offNoise - hump * arcAmp;
+        }
+
+        for (int i = 0; i < segs; i++) {
+            float sx = LINK_BEND_POINTS[(i + 1) * 2] - LINK_BEND_POINTS[i * 2];
+            float sy = LINK_BEND_POINTS[(i + 1) * 2 + 1] - LINK_BEND_POINTS[i * 2 + 1];
+            float segLen = (float) Math.hypot(sx, sy);
+
+            if (segLen < 1e-6f) {
+                LINK_BEND_NORMALS[i * 2] = 0f;
+                LINK_BEND_NORMALS[i * 2 + 1] = 0f;
+                continue;
+            }
+            LINK_BEND_NORMALS[i * 2] = -sy / segLen;
+            LINK_BEND_NORMALS[i * 2 + 1] = sx / segLen;
+        }
+
+        StackfulRender.pushState(() -> {
+            StackfulRender.z(Render.LAYER_SCENERY);
+            StackfulRender.blending(Render.BLENDING_ADD);
+
+            float glowHalf = toWorld(30f) * 0.5f;
+            for (int i = 0; i < segs; i += 2) {
+                int j = Math.min(i + 2, segs);
+                int endNormal = Math.min(j, segs - 1);
+
+                Lines.glowLine(LINK_BEND_POINTS[i * 2], LINK_BEND_POINTS[i * 2 + 1],
+                        LINK_BEND_NORMALS[i * 2] * glowHalf, LINK_BEND_NORMALS[i * 2 + 1] * glowHalf,
+                        LINK_BEND_POINTS[j * 2], LINK_BEND_POINTS[j * 2 + 1],
+                        LINK_BEND_NORMALS[endNormal * 2] * glowHalf, LINK_BEND_NORMALS[endNormal * 2 + 1] * glowHalf,
+                        Color.rgba8888(255, 255, 255, (int) (0.04f * 255f)),
+                        (float) i / segs, (float) j / segs);
+            }
+            StackfulRender.blending(Render.BLENDING_PREMUL);
+
+            float coreHalf = toWorld(5f) * 0.5f;
+            for (int i = 0; i < segs; i++) {
+                int endNormal = Math.min(i + 1, segs - 1);
+
+                Lines.softLine(LINK_BEND_POINTS[i * 2], LINK_BEND_POINTS[i * 2 + 1],
+                        LINK_BEND_NORMALS[i * 2] * coreHalf, LINK_BEND_NORMALS[i * 2 + 1] * coreHalf,
+                        LINK_BEND_POINTS[(i + 1) * 2], LINK_BEND_POINTS[(i + 1) * 2 + 1],
+                        LINK_BEND_NORMALS[endNormal * 2] * coreHalf, LINK_BEND_NORMALS[endNormal * 2 + 1] * coreHalf,
+                        Color.rgba8888(255, 255, 255, (int) (0.12f * 255f)),
+                        (float) i / segs, (float) (i + 1) / segs);
+            }
+        });
+    }
+
+    public double drawX() { return Physics.applyAlpha(lastX, x); }
+    public double drawY() { return Physics.applyAlpha(lastY, y) + bobOffset(); }
+
+    public void splatLinkLight(ShadowMap.Emitter out, PlayerEntity player) {
+        if (!preview || player == null) {
+            return;
+        }
+        if (linkBroken()) {
+            return;
+        }
+
+        Vector2d start = linkStart(player);
+        float x0 = (float) start.x;
+        float y0 = (float) start.y;
+
+        float half = width() * 0.5f;
+        float end = linkEndTo(x0, y0, (float) drawX() + half, (float) drawY() + half, half, Float.MAX_VALUE);
+        if (end <= 0.01f) {
+            return;
+        }
+
+        float dx = TmpShapes.v1f.x - x0;
+        float dy = TmpShapes.v1f.y - y0;
+        int steps = Math.max(1, (int) Math.ceil(end / 0.3f));
+        for (int i = 0; i <= steps; i++) {
+            float t = (float) i / steps;
+            float power = 0.187f * Lines.linkLightProfile(t);
+
+            if (power > 0f) {
+                out.add(x0 + dx * t, y0 + dy * t, power);
+            }
+        }
+    }
+
     public void draw(float dx) {
-        final float frequency = 0.45f;
-        final float periodTicks = Time.ONE_SECOND / frequency;
+        float periodTicks = Time.ONE_SECOND / 0.45f;
 
         phase = (phase + Time.delta) % periodTicks;
         if (phase < 0f) {
             phase += periodTicks;
         }
-        float yOffset = bobOffset();
-        var tex = itemStack.item().texture;
-        double rx = Physics.applyAlpha(lastX, x) + dx;
-        double ry = Physics.applyAlpha(lastY, y) + yOffset;
+        double rx = drawX() + dx;
+        double ry = drawY();
         var pos = camera.relativize(rx, ry);
+        float posX = pos.x;
+        float posY = pos.y;
 
         float w = width();
-        var shadow = ShadowMap.getEntityColorTo(rx, ry, w, w, TmpShapes.c1);
+        Color shadow = ShadowMap.getEntityColorTo(rx, ry, w, w, TmpShapes.c1);
 
-        StackfulRender.draw(tex, shadow.rgba8888(), pos.x, pos.y, w, w);
-        Fill.rectangleBorder(pos.x, pos.y, w, w, toWorld(1), shadow.rgba8888());
+        if (preview && Inventory.inventoryOpen) {
+            drawPlayerLink(posX + w * 0.5f, posY + w * 0.5f, w * 0.5f);
+        }
+
+        StackfulRender.draw(itemStack.item().texture, shadow.rgba8888(), posX, posY, w, w);
+        float framePad = toWorld(2f);
+        if (selected) {
+            Fill.rectangleBorder(posX - framePad, posY - framePad, w + framePad * 2f, w + framePad * 2f,
+                    toWorld(1.5f), Color.rgba8888(255, 255, 255, 210));
+        }
+        if (pinned) {
+            Fill.rectangleBorder(posX - framePad, posY - framePad, w + framePad * 2f, w + framePad * 2f,
+                    toWorld(1.5f), Color.rgba8888(255, 196, 74, 235));
+        }
         if (itemStack.count() > 1) {
-            WorldDrawing.drawGameText(pos.x, pos.y, String.valueOf(itemStack.count()), shadow.rgba8888());
+            WorldDrawing.drawGameText(posX, posY, String.valueOf(itemStack.count()), shadow.rgba8888());
         }
     }
 

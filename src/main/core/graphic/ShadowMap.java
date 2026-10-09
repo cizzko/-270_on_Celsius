@@ -24,6 +24,9 @@ public final class ShadowMap {
     private static final Logger log = LogManager.getLogger(ShadowMap.class);
 
     static byte[] light, tmp;
+    static float[] dyn;
+    static int[] dynTouched;
+    static int dynTouchedCount;
     static byte[] tileTrans, tileEmission; // исходные от блоков; числовые проценты [0,100]
     static byte[] trans, diffusion;        // предвычисленные значения
     static short[] lightHeightMap;
@@ -135,6 +138,19 @@ public final class ShadowMap {
             cols = newCols;
             light = new byte[rows * cols];
             tmp   = new byte[rows * cols];
+            dyn   = new float[rows * cols];
+            dynTouched = new int[rows * cols];
+            dynTouchedCount = 0;
+        }
+        ensureDynamic();
+    }
+
+    private static void ensureDynamic() {
+        int need = rows * cols;
+        if (dyn == null || dyn.length != need) {
+            dyn = new float[need];
+            dynTouched = new int[need];
+            dynTouchedCount = 0;
         }
     }
 
@@ -212,6 +228,8 @@ public final class ShadowMap {
     private static void recalcRegion(int rx0, int ry0, int rx1, int ry1) {
         var light = ShadowMap.light;
 
+        buildDynamic();
+
         for (int y = ry0; y <= ry1; y++) {
             int row = cols * (y - minY);
             for (int x = rx0; x <= rx1; x++) {
@@ -221,6 +239,7 @@ public final class ShadowMap {
 
                 float skyLight = skyLight(x);
                 float emission = normalize(tileEmission[tile]);
+                emission = max(emission, dyn[i]);
                 float sky = applySkyLight(x, y, skyLight);
                 if (sky > 0) result = max(sky, emission);
                 // else         result = max(adjacentLight(x, y, sky), emission);
@@ -427,6 +446,60 @@ public final class ShadowMap {
     static float normalize(int val) {
         return unjava_clamp(((float)val)/100f);
     }
+
+    public interface DynamicLightProvider {
+        void splat(Emitter out);
+    }
+
+    public interface Emitter {
+        void add(double wx, double wy, float power);
+    }
+
+    private static DynamicLightProvider dynamicProvider;
+
+    public static void setDynamicLightProvider(DynamicLightProvider provider) {
+        dynamicProvider = provider;
+    }
+
+    private static void buildDynamic() {
+        if (rows <= 0 || cols <= 0) {
+            return;
+        }
+        ensureDynamic();
+        for (int k = 0; k < dynTouchedCount; k++) {
+            dyn[dynTouched[k]] = 0f;
+        }
+        dynTouchedCount = 0;
+
+        DynamicLightProvider provider = dynamicProvider;
+        if (provider == null) {
+            return;
+        }
+        provider.splat(EMITTER);
+    }
+
+    private static final Emitter EMITTER = (wx, wy, power) -> {
+        if (!(power > 0f)) {
+            return;
+        }
+        int bx = (int) floor(wx);
+        int by = (int) floor(wy);
+        if (!inBounds(bx, by)) {
+            return;
+        }
+        int i = pos2index(bx, by);
+        float cur = dyn[i];
+        if (cur >= power) {
+            return;
+        }
+        if (cur <= 0f) {
+            if (dynTouchedCount >= dynTouched.length) {
+                return;
+            }
+            dynTouched[dynTouchedCount++] = i;
+        }
+        dyn[i] = power;
+    };
 
     public static void setSunFade(int rgba8888) {
         if (rgba8888 != sunFade.rgba8888()) {

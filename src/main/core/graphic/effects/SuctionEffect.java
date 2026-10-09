@@ -26,7 +26,6 @@ public final class SuctionEffect extends InstancedParticleEffect {
     public static final float STREAM_RATE = 400f;
     public static final int POOL_SIZE = 2048;
     public static final int MAX_SPAWN_PER_FRAME = 32;
-    public static final float SPAWN_FALLOFF_RADIUS = 28f;
     public static final float PARTICLE_SIZE_MIN = 0.10f;
     public static final float PARTICLE_SIZE_MAX = 0.12f;
     private static final float CANDIDATE_REBUILD_DRIFT = 4f;
@@ -154,9 +153,7 @@ public final class SuctionEffect extends InstancedParticleEffect {
             }
         }
         aliveCount = writeIndex;
-        if (cursor > writeIndex) {
-            cursor = 0;
-        }
+        cursor = writeIndex;
     }
 
     private SuctionParticle obtainParticle() {
@@ -164,13 +161,16 @@ public final class SuctionEffect extends InstancedParticleEffect {
         if (aliveCount >= len) {
             return null;
         }
-        int idx = cursor;
+        int idx = Math.max(cursor, aliveCount);
         SuctionParticle sp = (SuctionParticle) pool[idx];
         if (sp == null) {
             sp = (SuctionParticle) createParticle();
             pool[idx] = sp;
         }
-        cursor = (idx + 1) % len;
+        cursor = idx + 1;
+        if (cursor >= len) {
+            cursor = 0;
+        }
         return sp;
     }
 
@@ -193,7 +193,7 @@ public final class SuctionEffect extends InstancedParticleEffect {
             }
 
             if (ramp > 0f) {
-                spawnAccum += dtSec * STREAM_RATE * ramp;
+                spawnAccum += dtSec * STREAM_RATE * (0.5f - 0.5f * (float) Math.cos(ramp * Math.PI));
 
                 int toSpawn = Math.min((int) spawnAccum, MAX_SPAWN_PER_FRAME);
                 if (toSpawn > 0) {
@@ -209,7 +209,60 @@ public final class SuctionEffect extends InstancedParticleEffect {
         }
     }
 
-    private record Candidate(float spawnX, float spawnY, int color) {}
+    private static final int FACE_LEFT = 0;
+    private static final int FACE_RIGHT = 1;
+    private static final int FACE_DOWN = 2;
+    private static final int FACE_UP = 3;
+
+    private record Candidate(int blockX, int blockY, int face, TexturePalette.TextureEdges edges, int fallbackColor) {}
+
+    private void spawnFromCandidate(Candidate cand, ThreadLocalRandom rnd) {
+        TexturePalette.TextureEdges edges = cand.edges();
+        EdgePoint pt = null;
+        if (edges != null) {
+            pt = switch (cand.face()) {
+                case FACE_LEFT -> edges.randomLeft(rnd);
+                case FACE_RIGHT -> edges.randomRight(rnd);
+                case FACE_DOWN -> edges.randomDown(rnd);
+                default -> edges.randomUp(rnd);
+            };
+        }
+        float spawnX;
+        float spawnY;
+        int color;
+        if (pt != null) {
+            float jitter = (rnd.nextFloat() - 0.5f) / GuiDrawing.blockSize;
+            spawnX = cand.blockX() + pt.relX();
+            spawnY = cand.blockY() + pt.relY();
+            color = pt.color();
+            if (cand.face() == FACE_LEFT || cand.face() == FACE_RIGHT) {
+                spawnY += jitter;
+            } else {
+                spawnX += jitter;
+            }
+        } else {
+            color = cand.fallbackColor();
+            switch (cand.face()) {
+                case FACE_LEFT -> {
+                    spawnX = cand.blockX();
+                    spawnY = cand.blockY() + rnd.nextFloat();
+                }
+                case FACE_RIGHT -> {
+                    spawnX = cand.blockX() + 1f;
+                    spawnY = cand.blockY() + rnd.nextFloat();
+                }
+                case FACE_DOWN -> {
+                    spawnX = cand.blockX() + rnd.nextFloat();
+                    spawnY = cand.blockY();
+                }
+                default -> {
+                    spawnX = cand.blockX() + rnd.nextFloat();
+                    spawnY = cand.blockY() + 1f;
+                }
+            }
+        }
+        spawnParticle(spawnX, spawnY, color);
+    }
 
     private void spawnFromBlockEdges(int maxSpawn) {
         World world = Global.world;
@@ -219,7 +272,7 @@ public final class SuctionEffect extends InstancedParticleEffect {
 
         AABB camBounds = TmpShapes.aabb1;
         Global.camera.boundsTo(camBounds);
-        camBounds.expand(4);
+        camBounds.expand(1);
 
         int minX = (int) Math.floor(camBounds.minX);
         int maxX = (int) Math.ceil(camBounds.maxX);
@@ -248,7 +301,7 @@ public final class SuctionEffect extends InstancedParticleEffect {
             return;
         }
 
-        int limit = Math.min(candidates.size(), maxSpawn * 4);
+        int limit = candidates.size();
         for (int i = 0; i < limit; i++) {
             int j = i + rnd.nextInt(limit - i);
             Candidate tmp = candidates.get(i);
@@ -258,23 +311,13 @@ public final class SuctionEffect extends InstancedParticleEffect {
 
         int spawned = 0;
         for (int i = 0; i < limit && spawned < maxSpawn; i++) {
-            Candidate cand = candidates.get(i);
-            float spawnX = cand.spawnX();
-            float spawnY = cand.spawnY();
-            float dist = (float) Math.sqrt((spawnX - targetX) * (spawnX - targetX) + (spawnY - targetY) * (spawnY - targetY));
-            float falloff = 1f - Math.min(1f, dist / SPAWN_FALLOFF_RADIUS);
-
-            if (rnd.nextFloat() < falloff) {
-                spawnParticle(spawnX, spawnY, cand.color());
-                spawned++;
-            }
+            spawnFromCandidate(candidates.get(i), rnd);
+            spawned++;
         }
     }
 
     private void collectCandidates(World world, int minX, int maxX, int minY, int maxY) {
         candidates.clear();
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
-        float invBlockSize = 1.0f / GuiDrawing.blockSize;
 
         for (int x = minX; x <= maxX; x++) {
             for (int y = minY; y <= maxY; y++) {
@@ -287,44 +330,16 @@ public final class SuctionEffect extends InstancedParticleEffect {
                 int fallbackColor = (block.texture != null) ? TexturePalette.get(block.texture) : TexturePalette.DEFAULT_COLOR;
 
                 if (isAir(world, x - 1, y)) {
-                    if (edges != null) {
-                        EdgePoint pt = edges.randomLeft(rnd);
-                        if (pt != null) {
-                            candidates.add(new Candidate(x + pt.relX(), y + pt.relY() + (rnd.nextFloat() - 0.5f) * invBlockSize, pt.color()));
-                        }
-                    } else {
-                        candidates.add(new Candidate(x, y + rnd.nextFloat(), fallbackColor));
-                    }
+                    candidates.add(new Candidate(x, y, FACE_LEFT, edges, fallbackColor));
                 }
                 if (isAir(world, x + 1, y)) {
-                    if (edges != null) {
-                        EdgePoint pt = edges.randomRight(rnd);
-                        if (pt != null) {
-                            candidates.add(new Candidate(x + pt.relX(), y + pt.relY() + (rnd.nextFloat() - 0.5f) * invBlockSize, pt.color()));
-                        }
-                    } else {
-                        candidates.add(new Candidate(x + 1f, y + rnd.nextFloat(), fallbackColor));
-                    }
+                    candidates.add(new Candidate(x, y, FACE_RIGHT, edges, fallbackColor));
                 }
                 if (isAir(world, x, y - 1)) {
-                    if (edges != null) {
-                        EdgePoint pt = edges.randomDown(rnd);
-                        if (pt != null) {
-                            candidates.add(new Candidate(x + pt.relX() + (rnd.nextFloat() - 0.5f) * invBlockSize, y + pt.relY(), pt.color()));
-                        }
-                    } else {
-                        candidates.add(new Candidate(x + rnd.nextFloat(), y, fallbackColor));
-                    }
+                    candidates.add(new Candidate(x, y, FACE_DOWN, edges, fallbackColor));
                 }
                 if (isAir(world, x, y + 1)) {
-                    if (edges != null) {
-                        EdgePoint pt = edges.randomUp(rnd);
-                        if (pt != null) {
-                            candidates.add(new Candidate(x + pt.relX() + (rnd.nextFloat() - 0.5f) * invBlockSize, y + pt.relY(), pt.color()));
-                        }
-                    } else {
-                        candidates.add(new Candidate(x + rnd.nextFloat(), y + 1f, fallbackColor));
-                    }
+                    candidates.add(new Candidate(x, y, FACE_UP, edges, fallbackColor));
                 }
             }
         }
@@ -337,7 +352,6 @@ public final class SuctionEffect extends InstancedParticleEffect {
 
     private void spawnParticle(float spawnX, float spawnY, int color) {
         ThreadLocalRandom rnd = ThreadLocalRandom.current();
-        float accel = 10f + 24f * ramp;
         float size = PARTICLE_SIZE_MIN + rnd.nextFloat() * (PARTICLE_SIZE_MAX - PARTICLE_SIZE_MIN);
 
         float destX = targetX;
@@ -346,10 +360,12 @@ public final class SuctionEffect extends InstancedParticleEffect {
             destX = (float) (targetArea.minX + rnd.nextDouble() * targetArea.width());
             destY = (float) (targetArea.minY + rnd.nextDouble() * targetArea.height());
         }
+        float toX = destX - spawnX;
+        float toY = destY - spawnY;
 
         SuctionParticle sp = obtainParticle();
         if (sp != null) {
-            sp.init(spawnX, spawnY, destX, destY, accel, size, color);
+            sp.init(spawnX, spawnY, destX, destY, (2f + 4f * ramp) * (float) Math.sqrt(toX * toX + toY * toY), size, color);
             sp.alive = true;
         }
     }

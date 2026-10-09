@@ -57,11 +57,7 @@ public final class TexturePalette {
         return COLORS.getOrDefault(region.name(), DEFAULT_COLOR);
     }
 
-    public static int get(String key) {
-        return COLORS.getOrDefault(key, DEFAULT_COLOR);
-    }
-
-    public static void put(String key, int rgba8888) {
+   public static void put(String key, int rgba8888) {
         COLORS.put(key, rgba8888);
     }
 
@@ -69,11 +65,7 @@ public final class TexturePalette {
         return region != null ? EDGES.get(region.name()) : null;
     }
 
-    public static TextureEdges edges(String key) {
-        return EDGES.get(key);
-    }
-
-    public static void putEdges(String key, TextureEdges edgeData) {
+   public static void putEdges(String key, TextureEdges edgeData) {
         EDGES.put(key, edgeData);
     }
 
@@ -94,9 +86,13 @@ public final class TexturePalette {
     }
 
     public static TextureEdges computeEdges(BufferedImage img, int ox, int oy, int width, int height) {
-        return computeEdges(width, height, (x, y) -> {
+        return computeEdges(width, height, (x, y, outRgba) -> {
             int argb = img.getRGB(ox + x, oy + y);
-            return opaque(argb) ? Color.argbToRgba8888(argb) : -1;
+            if (!opaque(argb)) {
+                return false;
+            }
+            outRgba[0] = Color.argbToRgba8888(argb);
+            return true;
         });
     }
 
@@ -104,25 +100,29 @@ public final class TexturePalette {
         int width = Short.toUnsignedInt(pixels.width());
         int height = Short.toUnsignedInt(pixels.height());
         MemorySegment data = pixels.data();
-        return computeEdges(width, height, (x, y) -> {
+        return computeEdges(width, height, (x, y, outRgba) -> {
             int rgba = rgbaAt(data, x, y, width);
-            return opaqueRgba(rgba) ? rgba : -1;
+            if (!opaqueRgba(rgba)) {
+                return false;
+            }
+            outRgba[0] = rgba;
+            return true;
         });
     }
 
     private interface PixelRgba {
-        int get(int x, int y);
+        boolean get(int x, int y, int[] outRgba);
     }
 
     private static TextureEdges computeEdges(int width, int height, PixelRgba reader) {
         float invBlockSize = 1.0f / (float) GuiDrawing.blockSize;
+        int[] outRgba = new int[1];
 
         ArrayList<EdgePoint> leftList = new ArrayList<>(height);
         for (int py = 0; py < height; py++) {
             for (int px = 0; px < width; px++) {
-                int rgba = reader.get(px, py);
-                if (rgba >= 0) {
-                    leftList.add(new EdgePoint(px * invBlockSize, (height - 1 - py + 0.5f) * invBlockSize, rgba));
+                if (reader.get(px, py, outRgba)) {
+                    leftList.add(new EdgePoint(px * invBlockSize, (height - 1 - py + 0.5f) * invBlockSize, outRgba[0]));
                     break;
                 }
             }
@@ -131,9 +131,8 @@ public final class TexturePalette {
         ArrayList<EdgePoint> rightList = new ArrayList<>(height);
         for (int py = 0; py < height; py++) {
             for (int px = width - 1; px >= 0; px--) {
-                int rgba = reader.get(px, py);
-                if (rgba >= 0) {
-                    rightList.add(new EdgePoint((px + 1.0f) * invBlockSize, (height - 1 - py + 0.5f) * invBlockSize, rgba));
+                if (reader.get(px, py, outRgba)) {
+                    rightList.add(new EdgePoint((px + 1.0f) * invBlockSize, (height - 1 - py + 0.5f) * invBlockSize, outRgba[0]));
                     break;
                 }
             }
@@ -142,9 +141,8 @@ public final class TexturePalette {
         ArrayList<EdgePoint> downList = new ArrayList<>(width);
         for (int px = 0; px < width; px++) {
             for (int py = height - 1; py >= 0; py--) {
-                int rgba = reader.get(px, py);
-                if (rgba >= 0) {
-                    downList.add(new EdgePoint((px + 0.5f) * invBlockSize, (height - 1 - py) * invBlockSize, rgba));
+                if (reader.get(px, py, outRgba)) {
+                    downList.add(new EdgePoint((px + 0.5f) * invBlockSize, (height - 1 - py) * invBlockSize, outRgba[0]));
                     break;
                 }
             }
@@ -153,9 +151,8 @@ public final class TexturePalette {
         ArrayList<EdgePoint> upList = new ArrayList<>(width);
         for (int px = 0; px < width; px++) {
             for (int py = 0; py < height; py++) {
-                int rgba = reader.get(px, py);
-                if (rgba >= 0) {
-                    upList.add(new EdgePoint((px + 0.5f) * invBlockSize, (height - py) * invBlockSize, rgba));
+                if (reader.get(px, py, outRgba)) {
+                    upList.add(new EdgePoint((px + 0.5f) * invBlockSize, (height - py) * invBlockSize, outRgba[0]));
                     break;
                 }
             }

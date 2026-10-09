@@ -32,6 +32,16 @@ public final class StackfulRender {
 
     public static UniformBuffer uniformBuffer() { return stateFrame.rlist.uniformBuffer(); }
 
+    private static int reserveQuad(StateFrame frame, RenderList rlist, short vertexCountPerQuad, int ublock) {
+        RenderList target = rlist.checkSpace(1, vertexCountPerQuad);
+        if (target == rlist) {
+            return ublock;
+        }
+        frame.rlist = target;
+        frame.resetUniformBlock();
+        return frame.ublock();
+    }
+
     public static void drawRepeated(Atlas.Region texture,
                                     float bx, float by,
                                     float bw, float bh) {
@@ -258,12 +268,13 @@ public final class StackfulRender {
 
 
         short vertexCountPerQuad = queue.getVertexCountPerQuad(primitiveType);
-        rlist.checkSpace(1, vertexCountPerQuad);
+        ublock = reserveQuad(stateFrame, rlist, vertexCountPerQuad, ublock);
+        RenderList target = stateFrame.rlist;
 
-        int   vertexOffset = rlist.getVertexIndex();
+        int   vertexOffset = target.getVertexIndex();
         short vertexCount = vertexCountPerQuad;
 
-        rlist.addRectangle(primitiveType, rgba8888,
+        target.addRectangle(primitiveType, rgba8888,
                 x, y,
                 x2, y2,
                 x3, y3,
@@ -278,9 +289,9 @@ public final class StackfulRender {
         int indexOffset = quadIndex * INDICES_PER_QUAD;
         final short indexCount = INDICES_PER_QUAD;
 
-        long sortKey = makeSortKey(primitiveType, layer, blending, texId, shader, ublock, rlist.getItemIndex());
+        long sortKey = makeSortKey(primitiveType, layer, blending, texId, shader, ublock, target.getItemIndex());
 
-        rlist.push(sortKey,
+        target.push(sortKey,
                 vertexOffset, vertexCount,
                 indexOffset, indexCount);
     }
@@ -300,11 +311,12 @@ public final class StackfulRender {
             float u2, float v2
     ) {
         short vertexCountPerQuad = queue.getVertexCountPerQuad(primitiveType);
-        rlist.checkSpace(1, vertexCountPerQuad);
+        ublock = reserveQuad(stateFrame, rlist, vertexCountPerQuad, ublock);
+        RenderList target = stateFrame.rlist;
 
-        var vertexOffset = rlist.getVertexIndex();
+        var vertexOffset = target.getVertexIndex();
         var vertexCount = vertexCountPerQuad;
-        rlist.addRectangle(rgba8888, x, y, x2, y2, u, v, u2, v2);
+        target.addRectangle(rgba8888, x, y, x2, y2, u, v, u2, v2);
 
         final short INDICES_PER_QUAD = 6;
         final short VERTICES_PER_QUAD = 4;
@@ -312,9 +324,9 @@ public final class StackfulRender {
 
         var indexOffset = quadIndex * INDICES_PER_QUAD;
         var indexCount = INDICES_PER_QUAD;
-        var sortKey = makeSortKey(primitiveType, layer, blending, texId, shaderId, ublock, rlist.getItemIndex());
+        var sortKey = makeSortKey(primitiveType, layer, blending, texId, shaderId, ublock, target.getItemIndex());
 
-        rlist.push(sortKey,
+        target.push(sortKey,
                 vertexOffset, vertexCount,
                 indexOffset, indexCount);
     }
@@ -341,6 +353,12 @@ public final class StackfulRender {
                 x4, y4,
                 tex.u(), tex.v(),
                 tex.u2(), tex.v2()
+        );
+    }
+
+    public static void rectUv(Drawable tex, int colorRgba8888, float x, float y, float x2, float y2, float x3, float y3, float x4, float y4, float u, float v, float u2, float v2) {
+        var frame = stateFrame;
+        draw(frame.rlist, frame.primitiveType, frame.layer, frame.blending, tex.id(), frame.shader.id(), frame.ublock(), colorRgba8888, x, y, x2, y2, x3, y3, x4, y4, u, v, u2, v2
         );
     }
 

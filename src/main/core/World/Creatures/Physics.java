@@ -120,6 +120,9 @@ public final class Physics {
                 if (me == them) {
                     return;
                 }
+                if (them instanceof ItemEntity itemEntity && itemEntity.preview) {
+                    return;
+                }
 
                 if (completedCollisions.add(combine(me.id(), them.id()))) {
                     me.onCollide(them);

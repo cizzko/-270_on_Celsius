@@ -25,10 +25,11 @@ import static org.lwjgl.opengl.GL46.*;
 
 public final class HeatHazePost implements Disposable {
 
-    public static float RATE_LOW = 0.01f;
-    public static float RATE_HIGH = 8f;
-    public static final float HEMPM_FLOOR_TEMP = 300f;
-    public static final float VIS_CUT = 0.05f;
+    public static float RATE_LOW = 0.25f;
+    public static float RATE_HIGH = 20f;
+    public static final float HEMPM_FLOOR_TEMP = 600f;
+    public static final float HEMPM_TEMP_RAMP = 600f;
+    public static final float VIS_CUT = 0.15f;
     public static boolean enabled = true;
     public static boolean maskOverlay = false;
 
@@ -359,7 +360,7 @@ public final class HeatHazePost implements Disposable {
                         float rate = Math.abs(TemperatureMap.getTempChangeRate(bx, by));
                         float cellTemp = TemperatureMap.getTempSnapshotCell(bx, by);
 
-                        intensity = Math.max(rate <= RATE_LOW ? 0f : Math.min((rate - RATE_LOW) / (RATE_HIGH - RATE_LOW), 1f), cellTemp <= HEMPM_FLOOR_TEMP ? 0f : Math.min((cellTemp - HEMPM_FLOOR_TEMP) / 300f, 1f));
+                        intensity = Math.max(rate <= RATE_LOW ? 0f : Math.min((rate - RATE_LOW) / (RATE_HIGH - RATE_LOW), 1f), cellTemp <= HEMPM_FLOOR_TEMP ? 0f : Math.min((cellTemp - HEMPM_FLOOR_TEMP) / HEMPM_TEMP_RAMP, 1f));
                     }
                 }
                 float held = holdData[idx] * holdDecay;
