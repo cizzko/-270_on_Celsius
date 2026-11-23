@@ -6,9 +6,13 @@ uniform int u_worldWidth, u_worldHeight;
 
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= u_worldWidth || y >= u_worldHeight) return;
+    if (x >= u_worldWidth || y >= u_worldHeight) {
+        return;
+    }
     int idx = int(y * u_worldWidth + x);
-    if (m[idx] != 0) return;
+    if (m[idx] != 0) {
+        return;
+    }
 
     if (y == u_worldHeight - 1u) {
         p[idx] = 0.0;

@@ -13,15 +13,21 @@ float wrapX(float x) { return mod(mod(x, float(u_worldWidth)) + float(u_worldWid
 
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= u_worldWidth || y >= u_worldHeight) return;
+    if (x >= u_worldWidth || y >= u_worldHeight) {
+        return;
+    }
     int idx = int(y * u_worldWidth + x);
     if (s[idx] != 0 || m[idx] != 0) {
         dOut[idx] = dIn[idx];
         return;
     }
     float vx = vxIn[idx], vy = vyIn[idx];
-    if (isnan(vx) || isinf(vx)) vx = 0.0;
-    if (isnan(vy) || isinf(vy)) vy = 0.0;
+    if (isnan(vx) || isinf(vx)) {
+        vx = 0.0;
+    }
+    if (isnan(vy) || isinf(vy)) {
+        vy = 0.0;
+    }
     float rx = float(x) - vx * u_dt;
     float ry = float(y) - vy * u_dt;
     ry = clamp(ry, 0.5, float(u_worldHeight) - 1.5);
@@ -29,13 +35,20 @@ void main() {
     int sx = int(mod(rx, float(u_worldWidth)));
     int sy = int(clamp(ry, 0.0, float(u_worldHeight) - 1.0));
     int horzIdx = int(y) * u_worldWidth + sx;
-    if (s[horzIdx] != 0) rx = float(x);
+    if (s[horzIdx] != 0) {
+        rx = float(x);
+    }
     int vertIdx = sy * u_worldWidth + int(x);
-    if (s[vertIdx] != 0) ry = float(y);
+    if (s[vertIdx] != 0) {
+        ry = float(y);
+    }
     int finalX = int(mod(rx, float(u_worldWidth)));
     int finalY = int(clamp(ry, 0.0, float(u_worldHeight) - 1.0));
     int finalIdx = finalY * u_worldWidth + finalX;
-    if (s[finalIdx] != 0) { rx = float(x); ry = float(y); }
+    if (s[finalIdx] != 0) {
+        rx = float(x);
+        ry = float(y);
+    }
     int x0 = int(floor(rx)), x1 = (x0 + 1) % u_worldWidth;
     int y0 = int(clamp(ry, 0.0, float(u_worldHeight) - 2.0)), y1 = y0 + 1;
     float s1 = rx - float(x0), s0 = 1.0 - s1, t1 = ry - float(y0), t0 = 1.0 - t1;

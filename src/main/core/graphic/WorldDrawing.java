@@ -332,6 +332,9 @@ public final class WorldDrawing {
             maxX = viewport.blockMaxX();
             maxY = viewport.blockMaxY();
 
+            //todo бубубубебебе
+            TemperatureMap.syncViewport(minX, minY, maxX - minX + 1, maxY - minY + 1);
+
             if (useDefault) {
                 notMergingDraw();
             } else {

@@ -13,7 +13,9 @@ float round5(float v) { return floor(v * 100000.0 + 0.5) / 100000.0; }
 
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= u_worldWidth || y >= u_worldHeight) return;
+    if (x >= u_worldWidth || y >= u_worldHeight) {
+        return;
+    }
     int idx = int(y * u_worldWidth + x);
     float isAir = 1.0 - float(solid[idx]);
     if (isAir < 1.0 || int(y) < surf[x]) {

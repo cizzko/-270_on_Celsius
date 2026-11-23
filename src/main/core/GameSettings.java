@@ -15,6 +15,18 @@ public final class GameSettings {
     public static final int DEFAULT_TARGET_FPS        = -1;
     public static final String DEFAULT_LANGUAGE       = "en";
 
+    public enum EffectsQuality {
+        LOW(0.5f),
+        MEDIUM(0.75f),
+        HIGH(1f);
+
+        public final float hazeScale;
+
+        EffectsQuality(float hazeScale) {
+            this.hazeScale = hazeScale;
+        }
+    }
+
     public boolean verticalSync;
     public int targetFps; // -1 - uncapped
     public Render render;
@@ -24,19 +36,26 @@ public final class GameSettings {
         public static final boolean DEFAULT_DSA               = true;
         public static final boolean DEFAULT_BINDLESS_TEXTURES = true;
         public static final boolean DEFAULT_BATCH_TILE_RENDER = false;
+        public static final EffectsQuality DEFAULT_EFFECTS_QUALITY = EffectsQuality.HIGH;
 
         public boolean dsa;
         public boolean bindlessTextures;
         public boolean batchTileRender;
+        public EffectsQuality effectsQuality;
 
         public Render() {
-            this(DEFAULT_DSA, DEFAULT_BINDLESS_TEXTURES, DEFAULT_BATCH_TILE_RENDER);
+            this(DEFAULT_DSA, DEFAULT_BINDLESS_TEXTURES, DEFAULT_BATCH_TILE_RENDER, DEFAULT_EFFECTS_QUALITY);
         }
 
         public Render(boolean dsa, boolean bindlessTextures, boolean batchTileRender) {
+            this(dsa, bindlessTextures, batchTileRender, DEFAULT_EFFECTS_QUALITY);
+        }
+
+        public Render(boolean dsa, boolean bindlessTextures, boolean batchTileRender, EffectsQuality effectsQuality) {
             this.dsa = dsa;
             this.bindlessTextures = bindlessTextures;
             this.batchTileRender = batchTileRender;
+            this.effectsQuality = effectsQuality;
         }
     }
 
@@ -55,6 +74,9 @@ public final class GameSettings {
         verticalSync = current.verticalSync;
         targetFps = current.targetFps;
         language = current.language;
+        if (current.render != null && render != null) {
+            render.effectsQuality = current.render.effectsQuality;
+        }
     }
 
     public void save() {

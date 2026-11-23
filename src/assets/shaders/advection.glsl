@@ -11,54 +11,100 @@ layout(std430, binding = 9) buffer VyOut { float vyOut[]; };
 uniform float u_dt;
 uniform int u_worldWidth, u_worldHeight;
 
-float round5(float v) { return floor(v * 100000.0 + 0.5) / 100000.0; }
-float wrapX(float x) { return mod(mod(x, float(u_worldWidth)) + float(u_worldWidth), float(u_worldWidth)); }
+int wrapX(int v) {
+    int r = v % u_worldWidth;
+    return r < 0 ? r + u_worldWidth : r;
+}
+
+precise float sampleField(int which, int idx, int x, int y,
+                            inout double rayX, inout float rayY,
+                            bool useSolidFallback, float fallback) {
+    int w = u_worldWidth, h = u_worldHeight;
+    int sampleX = wrapX(int(rayX));
+    int sampleY = clamp(int(rayY), 0, h - 1);
+
+    if (s[y * w + wrapX(sampleX)] == 1) {
+        rayX = double(x);
+    }
+    if (s[sampleY * w + x] == 1) {
+        rayY = float(y);
+    }
+
+    int finalSampleX = wrapX(int(rayX));
+    int finalSampleY = clamp(int(rayY), 0, h - 1);
+    if (s[finalSampleY * w + wrapX(finalSampleX)] == 1) {
+        rayX = double(x);
+        rayY = float(y);
+    }
+
+    int xi = int(rayX);
+    int x0 = wrapX(xi);
+    int x1 = wrapX(x0 + 1);
+    int y0 = clamp(int(rayY), 0, h - 2);
+    int y1 = y0 + 1;
+    precise float s1 = float(rayX - double(xi));
+    precise float s0 = 1.0 - s1;
+    precise float t1 = rayY - float(y0);
+    precise float t0 = 1.0 - t1;
+
+    int i00 = y0 * w + wrapX(x0);
+    int i01 = y1 * w + wrapX(x0);
+    int i10 = y0 * w + x1;
+    int i11 = y1 * w + x1;
+
+    precise float v00 = (useSolidFallback && s[i00] == 1) ? fallback
+            : (which == 0 ? tIn[i00] : (which == 1 ? vxIn[i00] : vyIn[i00]));
+    precise float v01 = (useSolidFallback && s[i01] == 1) ? fallback
+            : (which == 0 ? tIn[i01] : (which == 1 ? vxIn[i01] : vyIn[i01]));
+    precise float v10 = (useSolidFallback && s[i10] == 1) ? fallback
+            : (which == 0 ? tIn[i10] : (which == 1 ? vxIn[i10] : vyIn[i10]));
+    precise float v11 = (useSolidFallback && s[i11] == 1) ? fallback
+            : (which == 0 ? tIn[i11] : (which == 1 ? vxIn[i11] : vyIn[i11]));
+
+    precise float inner0 = fma(t0, v00, t1 * v01);
+    precise float inner1 = fma(t0, v10, t1 * v11);
+    return fma(s0, inner0, s1 * inner1);
+}
 
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= u_worldWidth || y >= u_worldHeight) return;
-    int idx = int(y * u_worldWidth + x);
-    if (s[idx] != 0 || m[idx] != 0) {
-        tOut[idx] = (y == u_worldHeight - 1) ? 0.0 : tIn[idx];
-        vxOut[idx] = 0.0; vyOut[idx] = 0.0; return;
+    if (x >= u_worldWidth || y >= u_worldHeight) {
+        return;
     }
-    float vxH = vxIn[idx], vyH = vyIn[idx];
-    if (isnan(vxH) || isinf(vxH)) vxH = 0.0;
-    if (isnan(vyH) || isinf(vyH)) vyH = 0.0;
-    float rx = float(x) - vxH * u_dt, ry = float(y) - vyH * u_dt;
-    ry = clamp(ry, 0.5, float(u_worldHeight) - 0.5);
-    rx = wrapX(rx);
-    int sampleX = int(mod(rx, float(u_worldWidth)));
-    int sampleY = int(clamp(ry, 0.0, float(u_worldHeight) - 1.0));
-    int horzIdx = int(y) * u_worldWidth + sampleX; if (s[horzIdx] != 0) rx = float(x);
-    int vertIdx = sampleY * u_worldWidth + int(x); if (s[vertIdx] != 0) ry = float(y);
-    int finalSampleX = int(mod(rx, float(u_worldWidth)));
-    int finalSampleY = int(clamp(ry, 0.0, float(u_worldHeight) - 1.0));
-    int finalIdx = finalSampleY * u_worldWidth + finalSampleX;
-    if (s[finalIdx] != 0) { rx = float(x); ry = float(y); }
+    int w = u_worldWidth, h = u_worldHeight;
+    int wx = int(x), yy = int(y);
+    int idx = yy * w + wx;
 
-    if (ry > float(u_worldHeight) - 1.0) {
-        tOut[idx] = 0.0;
+    if (s[idx] != 0 || m[idx] != 0) {
+        tOut[idx] = (yy == h - 1) ? 0.0 : tIn[idx];
         vxOut[idx] = 0.0;
         vyOut[idx] = 0.0;
         return;
     }
 
-    int x0 = int(floor(rx)), x1 = (x0 + 1) % u_worldWidth;
-    int y0 = int(clamp(ry, 0.0, float(u_worldHeight) - 2.0)), y1 = y0 + 1;
-    float s1 = rx - float(x0), s0 = 1.0 - s1, t1 = ry - float(y0), t0 = 1.0 - t1;
-    x0 = int(mod(float(x0), float(u_worldWidth)));
-    int i00 = y0 * u_worldWidth + x0, i01 = y1 * u_worldWidth + x0;
-    int i10 = y0 * u_worldWidth + x1, i11 = y1 * u_worldWidth + x1;
-    float t00 = (s[i00] != 0) ? tIn[idx] : tIn[i00];
-    float t01 = (s[i01] != 0) ? tIn[idx] : tIn[i01];
-    float t10 = (s[i10] != 0) ? tIn[idx] : tIn[i10];
-    float t11 = (s[i11] != 0) ? tIn[idx] : tIn[i11];
-    tOut[idx] = round5(s0 * (t0 * t00 + t1 * t01) + s1 * (t0 * t10 + t1 * t11));
-    float vx00 = (s[i00] != 0) ? 0.0 : vxIn[i00], vy00 = (s[i00] != 0) ? 0.0 : vyIn[i00];
-    float vx01 = (s[i01] != 0) ? 0.0 : vxIn[i01], vy01 = (s[i01] != 0) ? 0.0 : vyIn[i01];
-    float vx10 = (s[i10] != 0) ? 0.0 : vxIn[i10], vy10 = (s[i10] != 0) ? 0.0 : vyIn[i10];
-    float vx11 = (s[i11] != 0) ? 0.0 : vxIn[i11], vy11 = (s[i11] != 0) ? 0.0 : vyIn[i11];
-    vxOut[idx] = (s0 * (t0 * vx00 + t1 * vx01) + s1 * (t0 * vx10 + t1 * vx11));
-    vyOut[idx] = (s0 * (t0 * vy00 + t1 * vy01) + s1 * (t0 * vy10 + t1 * vy11));
+    precise float vxHere = vxIn[idx];
+    precise float vyHere = vyIn[idx];
+    if (isnan(vxHere) || isinf(vxHere) || isnan(vyHere) || isinf(vyHere)) {
+        vxHere = 0.0;
+        vyHere = 0.0;
+    }
+
+    precise float rayY = clamp(float(y) - vyHere * u_dt, 0.5, float(h) - 1.5);
+    double rayX = double(double(x) - double(vxHere) * double(u_dt));
+    rayX = mod(rayX, double(w));
+    if (rayX < 0.0) {
+        rayX += double(w);
+    }
+
+    double rxT = rayX;
+    float ryT = rayY;
+    tOut[idx] = sampleField(0, idx, wx, yy, rxT, ryT, true, tIn[idx]);
+
+    double rxVx = rayX;
+    float ryVx = rayY;
+    vxOut[idx] = sampleField(1, idx, wx, yy, rxVx, ryVx, false, 0.0);
+
+    double rxVy = rayX;
+    float ryVy = rayY;
+    vyOut[idx] = sampleField(2, idx, wx, yy, rxVy, ryVy, false, 0.0);
 }

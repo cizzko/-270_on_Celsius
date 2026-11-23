@@ -133,7 +133,7 @@ public class Debug {
             String blockId = mouseBlock != null ? mouseBlock.key + " (BID: " + mouseBlock.id + ")" : "<void>";
             return "Mouse: " + mouseBlockPos + " ID: " + blockId + " HP: " + world.getHp(mouseBlockPos) +
                    " Shadow: " + ShadowMap.getColorTo(mouseBlockPos.x, mouseBlockPos.y, TmpShapes.c1) +
-                    " Temp: " + TemperatureMap.getTempCell(mouseBlockPos.x, mouseBlockPos.y);
+                    " Temp: " + TemperatureMap.getTempCell(mouseBlockPos.x, Math.max(0, mouseBlockPos.y));
         });
         setDebugValue(GameState.PLAYING, () -> "TempMap FPS: " + TemperatureMap.fps);
 

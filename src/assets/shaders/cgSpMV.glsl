@@ -7,7 +7,9 @@ uniform int u_worldWidth, u_worldHeight;
 
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= u_worldWidth || y >= u_worldHeight) return;
+    if (x >= u_worldWidth || y >= u_worldHeight) {
+        return;
+    }
     int idx = int(y * u_worldWidth + x);
     if (m[idx] != 0) {
         ap[idx] = 0.0;
@@ -23,13 +25,15 @@ void main() {
     float zR = (m[idxR] != 0) ? z[idx] : z[idxR];
 
     float zD, zU;
-    if (y == 0u) zD = z[idx];
-    else {
+    if (y == 0u) {
+        zD = z[idx];
+    } else {
         int idxD = int(y - 1u) * u_worldWidth + int(x);
         zD = (m[idxD] != 0) ? z[idx] : z[idxD];
     }
-    if (y == uint(u_worldHeight - 1)) zU = 0.0;
-    else {
+    if (y == uint(u_worldHeight - 1)) {
+        zU = 0.0;
+    } else {
         int idxU = int(y + 1u) * u_worldWidth + int(x);
         zU = (m[idxU] != 0) ? z[idx] : z[idxU];
     }

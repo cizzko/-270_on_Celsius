@@ -15,13 +15,17 @@ float round5(float v) { return floor(v * 100000.0 + 0.5) / 100000.0; }
 
 void main() {
     uint x = gl_GlobalInvocationID.x;
-    if (x >= u_worldWidth) return;
+    if (x >= u_worldWidth) {
+        return;
+    }
     int surfY = surf[x];
     float valid = step(1.0, float(surfY)) * step(float(surfY), float(u_worldHeight - 1));
     int blockY = surfY - 1;
     int idx = blockY * u_worldWidth + int(x);
     float solid = float(s[idx]);
-    if (solid == 0.0) return;
+    if (solid == 0.0) {
+        return;
+    }
     float deltaX = u_globalTime - float(x);
     float angle = (deltaX / u_effectiveWidth) * 6.283185307179586;
     float cosAngle = cos(angle);

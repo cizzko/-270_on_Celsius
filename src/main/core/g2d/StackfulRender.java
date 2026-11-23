@@ -25,8 +25,12 @@ public final class StackfulRender {
             throw new IllegalStateException();
         }
 
-        frame.rlist = queue.buffer.produce(frame.rlist);
-        frame.rlist.clear();
+        if (frameHead == null) {
+            frameHead = frame.rlist;
+        }
+        frameHead = queue.buffer.produce(frameHead);
+        frameHead.reset();
+        frame.rlist = frameHead;
         frame.resetUniformBlock();
     }
 
@@ -166,6 +170,7 @@ public final class StackfulRender {
     private static final ObjectArrayList<StateFrame> stack = new ObjectArrayList<>(MAX_NESTING);
 
     static StateFrame stateFrame;
+    private static RenderList frameHead;
 
     public static Shader defaultShader;
 

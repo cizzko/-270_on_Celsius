@@ -17,13 +17,15 @@ float getA(int idx, float p, int x, int y) {
     float pR = (m[idxR] != 0) ? p : pressure[idxR];
 
     float pD, pU;
-    if (y == 0) pD = p;
-    else {
+    if (y == 0) {
+        pD = p;
+    } else {
         int idxD = (y - 1) * u_worldWidth + x;
         pD = (m[idxD] != 0) ? p : pressure[idxD];
     }
-    if (y == u_worldHeight - 1) pU = 0.0;
-    else {
+    if (y == u_worldHeight - 1) {
+        pU = 0.0;
+    } else {
         int idxU = (y + 1) * u_worldWidth + x;
         pU = (m[idxU] != 0) ? p : pressure[idxU];
     }
@@ -33,7 +35,9 @@ float getA(int idx, float p, int x, int y) {
 
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= u_worldWidth || y >= u_worldHeight) return;
+    if (x >= u_worldWidth || y >= u_worldHeight) {
+        return;
+    }
     int idx = int(y * u_worldWidth + x);
     if (m[idx] != 0) {
         r[idx] = 0.0;

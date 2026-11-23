@@ -28,6 +28,19 @@
     "u_visCut": { "type": "FLOAT" },
     "u_zoom": { "type": "FLOAT" },
     "u_flat": { "type": "FLOAT" },
-    "u_maskOverlay": { "type": "FLOAT" }
+    "u_maskOverlay": { "type": "FLOAT" },
+    "u_useGpuHaze": { "type": "FLOAT" },
+    "u_hazeMode": { "type": "INT" },
+    "u_ageMax": { "type": "INT" },
+    "u_sigmaLow": { "type": "FLOAT" },
+    "u_sigmaHigh": { "type": "FLOAT" },
+    "u_deltaLow": { "type": "FLOAT" },
+    "u_deltaHigh": { "type": "FLOAT" },
+    "u_holdMin": { "type": "FLOAT" },
+    "u_prevOffset": { "type": "FLOAT" },
+    "u_prevScale": { "type": "FLOAT" },
+    "u_effectScale": { "type": "FLOAT" },
+    "u_worldWidth": { "type": "INT" },
+    "u_worldHeight": { "type": "INT" }
   }
 }

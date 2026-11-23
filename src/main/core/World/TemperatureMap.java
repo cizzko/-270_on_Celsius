@@ -8,20 +8,22 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import core.Application;
+import core.GameSettings;
 import core.Time;
 import core.World.Weather.Sun;
 import core.World.WorldGenerator.Biomes;
 import core.WorldPart;
 import core.content.blocks.Block;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import core.content.entity.LivingEntity;
 import core.math.MathUtil;
 import core.util.BatchScope;
-import core.util.Debug;
+import core.util.Config;
 import core.util.Disposable;
 
 import static core.Global.*;
 import static core.World.WorldGenerator.WorldGeneratorConstants.*;
-import static java.lang.Math.clamp;
 
 //todo есть куда стремиться
 //а еще есть быстрая гпу версия, но она фризит рендер
@@ -76,6 +78,34 @@ public final class TemperatureMap implements Disposable {
     private static byte[] blockSolid;
     private static byte[] boundaryMask;
 
+    static float[] capProp;
+    static float[] condProp;
+    static float[] condRawProp;
+    static float[] emisProp;
+    static float[] albedoProp;
+    static float[] sunFactorW;
+
+    static byte[] surfProp;
+
+    static boolean useHeadlessBlockCache = false;
+    public static final Int2ObjectOpenHashMap<Block> headlessBlockById = new Int2ObjectOpenHashMap<>();
+
+    public static boolean USE_GPU_THERMAL = false;
+    private static TempMapGpuHost gpuHost;
+    private static boolean gpuStaticDirty = true;
+
+    private static int[] gpuTempDirtyIdx = new int[1024];
+    private static int gpuTempDirtyCount = 0;
+    private static int[] gpuStaticDirtyIdx = new int[1024];
+    private static int gpuStaticDirtyCount = 0;
+
+    private static boolean gpuDensityStale = false;
+
+    private static float[] snapTempBuf;
+    private static float[] snapRateBuf;
+    private static int snapCap = 0;
+    private static boolean snapPrimed = false;
+
     public static int chunkShift = 5;
 
     public static float SLEEP_TEMP_THRESHOLD = 0.3f;
@@ -89,6 +119,7 @@ public final class TemperatureMap implements Disposable {
     public static boolean USE_SOLAR_HEATING = true;
     public static boolean USE_SIMPLE_VELOCITY_ADVECTION = false;
     public static boolean DISABLE_VELOCITY_DIFFUSION = false;
+    public static boolean USE_FIXED_BOUNDARY_DIV = true;
 
     public static float RADIATIVE_COOLING_RATE = 0.0001f;
     public static float ATMOSPHERIC_COOLING_RATE = 0.000001f;
@@ -103,12 +134,24 @@ public final class TemperatureMap implements Disposable {
     private static final float FIRST_SOR_OMEGA = SOR_OMEGA;
 
     private static final float BUOYANCY_K = 0.023f;
-    private static final float PRESSURE_K = 0.7f;
+    public static float PRESSURE_K = 0.7f;
     private static final float DAMPING = 0.99f;
     private static final float DT = 0.1f;
+    public static float HAZE_TAU_SECONDS = 1.0f;
+    public static float HAZE_VAR_CLAMP = 10000f;
+    public static float HAZE_HOLD_SIGMA = 0.34f;
+    public static int HAZE_HOLD_TICKS = 50;
+    public static int HAZE_MODE = 1;
+    public static float HAZE_DELTA_HOLD = 0.34f;
+    public static int HAZE_AGE_MAX = 13;
+    public static float HAZE_PREV_OFFSET = 300f;
+    public static float HAZE_PREV_SCALE = 2f;
+    public static float THERMAL_EXPANSION = 0f;
+    public static float REF_TEMP = 20f;
+    public static float TEMP_SCALE = 100f;
 
     public static final float VELOCITY_CUTOFF = 0.015f;
-    private static final float PRESSURE_DECAY = 0.95f;
+    public static float PRESSURE_DECAY = 0.95f;
     private static final float PREDICT_VELOCITY_MULT = 3.0f;
     private static final float CHUNK_SPREAD_TEMP_THRESHOLD = SLEEP_TEMP_THRESHOLD * 1.5f;
 
@@ -123,8 +166,7 @@ public final class TemperatureMap implements Disposable {
     private static final float GRAVITY_STRENGTH = -0.002f;
     private static final float COOLING_SLOPE = 0.005f;
 
-    private static final float DIVERGENCE = -0.5f * PRESSURE_K / DT;
-    private static final float PRESSURE_GRAD = 0.5f * DT;
+    public static final float PRESSURE_GRAD = 0.5f * DT;
 
     public static long MAX_FRAME_BUDGET_NANOS = 90_000_000L;
 
@@ -133,8 +175,6 @@ public final class TemperatureMap implements Disposable {
     public static boolean SIMPLIFY_TEMPERATURE_ADVECTION = true;
     public static boolean SIMPLIFY_SOR = true;
 
-    private static final int MASK_THERMAL = 1;
-    private static final int MASK_ADVECTION = 2;
     private static int frameCounter = 0;
 
     private static int WORLD_WIDTH;
@@ -148,6 +188,7 @@ public final class TemperatureMap implements Disposable {
 
     public static int fps = 0, targetFPS = 10, accumFPS = 0;
     public static float temperatureDt = 0f;
+
     private static double tickDtSeconds = 0.1;
     private static long lastSwapFPS = System.currentTimeMillis();
 
@@ -155,13 +196,8 @@ public final class TemperatureMap implements Disposable {
 
     private static int wrapX(int x) {
         int w = WORLD_WIDTH;
-        if (x < 0) {
-            return x + w;
-        }
-        if (x >= w) {
-            return x - w;
-        }
-        return x;
+        int m = x % w;
+        return m < 0 ? m + w : m;
     }
 
     private static float wrapFloatX(float x) {
@@ -173,12 +209,12 @@ public final class TemperatureMap implements Disposable {
         return m;
     }
 
-    private static int adaptiveIterations(int activeDiameter) {
-        return clamp(activeDiameter >> 6, SOR_MIN_ITERATIONS, SOR_MAX_ITERATIONS);
+        private static int adaptiveIterations(int activeDiameter) {
+        return Math.clamp(activeDiameter >> 6, SOR_MIN_ITERATIONS, SOR_MAX_ITERATIONS);
     }
 
     public static int pos2index(int x, int y) {
-        return wrapX(x) * WORLD_HEIGHT + y;
+        return y * WORLD_WIDTH + wrapX(x);
     }
 
     public static boolean isFluidBoundary(int x, int y) {
@@ -202,8 +238,8 @@ public final class TemperatureMap implements Disposable {
             }
         }
 
-        final int yLowerBound = (int) (world.sizeY / 2);
-        final double c = 5.0 / yLowerBound;
+        int yLowerBound = (int) (world.sizeY / 2);
+        double c = 5.0 / yLowerBound;
 
         for (int x = 0; x < WORLD_WIDTH; x++) {
             int surfaceY = world.surfaces[x];
@@ -230,6 +266,7 @@ public final class TemperatureMap implements Disposable {
                 }
                 setTemp(x, y, temp);
                 density[pos2index(x, y)] = 1.0f;
+                refreshPropsCell(x, y, world.getBlock(x, y));
             }
         }
 
@@ -277,6 +314,15 @@ public final class TemperatureMap implements Disposable {
         blockSolid = new byte[length];
         boundaryMask = new byte[length];
 
+        capProp = new float[length];
+        condProp = new float[length];
+        condRawProp = new float[length];
+        emisProp = new float[length];
+        albedoProp = new float[length];
+        surfProp = new byte[length];
+
+        sunFactorW = new float[WORLD_WIDTH];
+
         int chunkSize = 1 << chunkShift;
         chunksX = (WORLD_WIDTH + chunkSize - 1) >> chunkShift;
         chunksY = (WORLD_HEIGHT + chunkSize - 1) >> chunkShift;
@@ -286,13 +332,49 @@ public final class TemperatureMap implements Disposable {
         nextActiveChunks = new boolean[chunkCount];
         activeChunkIndices = new int[chunkCount];
         activeChunkCount = 0;
+        snapPrimed = false;
+        gpuTempDirtyCount = 0;
+        gpuStaticDirtyCount = 0;
+        gpuDensityStale = false;
+        gpuStaticDirty = true;
+        if (gpuHost != null) {
+            try {
+                gpuHost.invalidate();
+            } catch (Exception e) {
+                Application.log.error(e);
+            }
+        }
     }
+
     public static void start() {
         if (scheduler != null) {
             scheduler.shutdown();
         }
 
-        var scope = new BatchScope(world.genPool);
+        BatchScope scope = new BatchScope(world.genPool);
+
+        boolean onCpu = Config.getBoolean("TemperatureMapOnCpu", false);
+        boolean gpuMode = false;
+        if (!onCpu) {
+            if (renderThread == null) {
+                Application.log.warn("TemperatureMap GPU requested but render thread is null; CPU fallback");
+            } else {
+                try {
+                    gpuMode = Boolean.TRUE.equals(renderThread.submit(TemperatureMap::initGpu)
+                            .get(60, TimeUnit.SECONDS));
+                } catch (Exception e) {
+                    Application.log.error(e);
+                }
+            }
+        }
+        boolean useGpuSchedule = gpuMode;
+        Application.log.info("TemperatureMap " + (useGpuSchedule
+                ? "GPU mode (render thread), TemperatureMapOnCpu=false"
+                : "CPU mode" + (onCpu ? " (TemperatureMapOnCpu=true)" : " (GPU unavailable)")));
+        if (useGpuSchedule) {
+            Application.log.info("TemperatureMap haze " + (HAZE_MODE == 2 ? "medium" : "high"));
+        }
+
         scheduler = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
             private AtomicInteger threadId = new AtomicInteger(0);
 
@@ -301,8 +383,7 @@ public final class TemperatureMap implements Disposable {
                 Thread t = new Thread(r, "TemperatureMap-Update-" + threadId.getAndIncrement());
                 t.setDaemon(true);
                 t.setUncaughtExceptionHandler((thread, e) -> {
-                    System.err.println("[TemperatureMap] Uncaught exception in " + thread.getName() + ": " + e);
-                    e.printStackTrace(System.err);
+                    Application.log.error(e);
                 });
                 return t;
             }
@@ -312,25 +393,140 @@ public final class TemperatureMap implements Disposable {
             if (SIM_PAUSED.get()) {
                 return;
             }
-            long tickStartNs = System.nanoTime();
-            update(scope);
-            tickDtSeconds = (System.nanoTime() - tickStartNs) / 1_000_000_000.0;
-            accumFPS++;
-            long now = System.currentTimeMillis();
-            if (now - lastSwapFPS >= 1000) {
-                lastSwapFPS = now;
-                fps = accumFPS;
-                accumFPS = 0;
+            if (useGpuSchedule) {
+                renderThread.schedule(() -> runTick(scope));
+            } else {
+                runTick(scope);
             }
         }, 0, 100, TimeUnit.MILLISECONDS);
     }
 
+    private static void runTick(BatchScope scope) {
+        long tickStartNs = System.nanoTime();
+        update(scope);
+        tickDtSeconds = (System.nanoTime() - tickStartNs) / 1_000_000_000.0;
+        accumFPS++;
+        long now = System.currentTimeMillis();
+        if (now - lastSwapFPS >= 1000) {
+            lastSwapFPS = now;
+            fps = accumFPS;
+            accumFPS = 0;
+        }
+    }
+
     public static void updateBlock(int x, int y, Block block) {
+        if (block == null) {
+            block = Block.AIR;
+        }
+        if (useHeadlessBlockCache) {
+            headlessBlockById.put(block.id, block);
+        }
+        refreshPropsCell(x, y, block);
+
+        queueGpuStaticCell(x, y);
+        markAreaActive(x, y, 1);
+    }
+
+    static float blockCapacityOf(float thermalCapacity) {
+        return thermalCapacity > 0f ? Math.max(thermalCapacity * CAPACITY_SCALE, MIN_CAPACITY) : 1f;
+    }
+
+    static Block resolveBlock(int x, int y) {
+        if (useHeadlessBlockCache) {
+            int id = Short.toUnsignedInt(world.tiles[world.pos2index(x, y)]);
+            Block cached = headlessBlockById.get(id);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        return world.getBlock(x, y);
+    }
+
+    static void markGpuStaticDirty() {
+        gpuStaticDirty = true;
+    }
+
+    private static void queueGpuTempCell(int x, int y) {
+        if (WORLD_WIDTH <= 0 || WORLD_HEIGHT <= 0 || temps == null) {
+            return;
+        }
+        if (!world.inBounds(x, y)) {
+            return;
+        }
         int idx = pos2index(x, y);
-        boolean solid = world.isBlockType(x, y, Block.Type.SOLID);
+        if (gpuTempDirtyCount >= gpuTempDirtyIdx.length) {
+            gpuTempDirtyIdx = java.util.Arrays.copyOf(gpuTempDirtyIdx, gpuTempDirtyIdx.length * 2);
+        }
+        gpuTempDirtyIdx[gpuTempDirtyCount++] = idx;
+    }
+
+    private static void queueGpuStaticCell(int x, int y) {
+        if (WORLD_WIDTH <= 0 || WORLD_HEIGHT <= 0) {
+            return;
+        }
+        if (!world.inBounds(x, y)) {
+            return;
+        }
+        int idx = pos2index(x, y);
+        if (gpuStaticDirtyCount >= gpuStaticDirtyIdx.length) {
+            gpuStaticDirtyIdx = java.util.Arrays.copyOf(gpuStaticDirtyIdx, gpuStaticDirtyIdx.length * 2);
+        }
+        gpuStaticDirtyIdx[gpuStaticDirtyCount++] = idx;
+    }
+
+    static void refreshPropsCell(int x, int y, Block block) {
+        int idx = pos2index(x, y);
+        boolean solid = block != null && block.type == Block.Type.SOLID;
         blockSolid[idx] = solid ? (byte) 1 : 0;
         boundaryMask[idx] = (y <= 0 || y >= WORLD_HEIGHT - 1 || solid) ? (byte) 1 : 0;
-        markAreaActive(x, y, 1);
+        if (block == null) {
+            capProp[idx] = 1f;
+            condProp[idx] = 0f;
+            condRawProp[idx] = 0f;
+            emisProp[idx] = 1f;
+            albedoProp[idx] = 0.15f;
+            surfProp[idx] = 0;
+            return;
+        }
+        capProp[idx] = blockCapacityOf(block.thermalCapacity);
+        condProp[idx] = CONDUCTIVITY_SCALE * block.thermalConductivity;
+        condRawProp[idx] = block.thermalConductivity;
+        emisProp[idx] = block.emissivity / 100.0f;
+        albedoProp[idx] = block.albedo / 100.0f;
+        int surfaceY = world.surfaces[wrapX(x)];
+        surfProp[idx] = (solid && y == surfaceY - 1) ? (byte) 1 : 0;
+    }
+
+    static float faceConductanceRaw(float kA, float capA, float kB, float capB) {
+        float rawK = CONDUCTIVITY_SCALE * (kA + kB) * 0.5f;
+        float maxK = 0.25f * Math.min(capA, capB) / DT;
+        return Math.min(rawK, maxK);
+    }
+
+    static float faceConductance(float condA, float capA, float condB, float capB) {
+        float rawK = (condA + condB) * 0.5f;
+        float maxK = 0.25f * Math.min(capA, capB) / DT;
+        return Math.min(rawK, maxK);
+    }
+
+    static void recomputeSunFactors() {
+        float effectiveWidth = WORLD_WIDTH - COPY_SIZE;
+        float twoPi = 2.0f * (float) Math.PI;
+        for (int x = 0; x < WORLD_WIDTH; x++) {
+            float deltaX = (float) (Sun.globalTime - x);
+            float angle = (deltaX / effectiveWidth) * twoPi;
+            float cosAngle = (float) Math.cos(angle);
+            float angleFactor = (float) Math.acos(cosAngle) / (float) Math.PI;
+            sunFactorW[x] = 1.0f - angleFactor;
+        }
+        TempMapGpuHost host = gpuHost;
+        if (USE_GPU_THERMAL && host != null && host.isInited()) {
+            host.uploadSunFactors(sunFactorW);
+        }
+    }
+
+    static float sunFactorAt(int x) {
+        return sunFactorW[wrapX(x)];
     }
 
     public static void markChunkActive(int cx, int cy) {
@@ -345,15 +541,15 @@ public final class TemperatureMap implements Disposable {
         int maxCx = (wrapX(x + radiusBlocks) >> chunkShift);
         if (maxCx < minCx) {
             for (int cx = 0; cx < chunksX; cx++) {
-                int minCy = clamp((y - radiusBlocks) >> chunkShift, 0, chunksY - 1);
-                int maxCy = clamp((y + radiusBlocks) >> chunkShift, 0, chunksY - 1);
+                int minCy = Math.clamp((y - radiusBlocks) >> chunkShift, 0, chunksY - 1);
+                int maxCy = Math.clamp((y + radiusBlocks) >> chunkShift, 0, chunksY - 1);
                 for (int cy = minCy; cy <= maxCy; cy++) {
                     markChunkActive(cx, cy);
                 }
             }
         } else {
-            int minCy = clamp((y - radiusBlocks) >> chunkShift, 0, chunksY - 1);
-            int maxCy = clamp((y + radiusBlocks) >> chunkShift, 0, chunksY - 1);
+            int minCy = Math.clamp((y - radiusBlocks) >> chunkShift, 0, chunksY - 1);
+            int maxCy = Math.clamp((y + radiusBlocks) >> chunkShift, 0, chunksY - 1);
             for (int cx = minCx; cx <= maxCx; cx++) {
                 for (int cy = minCy; cy <= maxCy; cy++) {
                     markChunkActive(cx, cy);
@@ -390,12 +586,12 @@ public final class TemperatureMap implements Disposable {
         }
     }
 
-    private static float blockCapacity(Block block) {
+    static float blockCapacity(Block block) {
         float cap = block.thermalCapacity;
         return cap > 0f ? Math.max(cap * CAPACITY_SCALE, MIN_CAPACITY) : 1f;
     }
 
-    private static float getFaceConductance(Block blockA, Block blockB) {
+    static float getFaceConductance(Block blockA, Block blockB) {
         float rawK = CONDUCTIVITY_SCALE * (blockA.thermalConductivity + blockB.thermalConductivity) * 0.5f;
         float maxK = 0.25f * Math.min(blockCapacity(blockA), blockCapacity(blockB)) / DT;
         return Math.min(rawK, maxK);
@@ -403,18 +599,18 @@ public final class TemperatureMap implements Disposable {
 
     private static float sampleWithCorrection(float[] field, int idx, int x, int y, double rayX, float rayY, boolean useSolidFallback, float fallback) {
         int sampleX = Math.floorMod((int) rayX, WORLD_WIDTH);
-        int sampleY = Math.max(0, Math.min(WORLD_HEIGHT - 1, (int) rayY));
+        int sampleY = Math.clamp((int) rayY, 0, WORLD_HEIGHT - 1);
 
-        if (blockSolid[wrapX(sampleX) * WORLD_HEIGHT + y] == 1) {
+        if (blockSolid[y * WORLD_WIDTH + wrapX(sampleX)] == 1) {
             rayX = x;
         }
-        if (blockSolid[x * WORLD_HEIGHT + sampleY] == 1) {
+        if (blockSolid[sampleY * WORLD_WIDTH + x] == 1) {
             rayY = y;
         }
 
         int finalSampleX = Math.floorMod((int) rayX, WORLD_WIDTH);
-        int finalSampleY = Math.max(0, Math.min(WORLD_HEIGHT - 1, (int) rayY));
-        if (blockSolid[wrapX(finalSampleX) * WORLD_HEIGHT + finalSampleY] == 1) {
+        int finalSampleY = Math.clamp((int) rayY, 0, WORLD_HEIGHT - 1);
+        if (blockSolid[finalSampleY * WORLD_WIDTH + wrapX(finalSampleX)] == 1) {
             rayX = x;
             rayY = y;
         }
@@ -422,17 +618,17 @@ public final class TemperatureMap implements Disposable {
         int xi = (int) rayX;
         int x0 = Math.floorMod(xi, WORLD_WIDTH);
         int x1 = wrapX(x0 + 1);
-        int y0 = Math.max(0, Math.min(WORLD_HEIGHT - 2, (int) rayY));
+        int y0 = Math.clamp((int) rayY, 0, WORLD_HEIGHT - 2);
         int y1 = y0 + 1;
         float s1 = (float) (rayX - xi);
         float s0 = 1 - s1;
         float t1 = rayY - y0;
         float t0 = 1 - t1;
 
-        int i00 = wrapX(x0) * WORLD_HEIGHT + y0;
-        int i01 = wrapX(x0) * WORLD_HEIGHT + y1;
-        int i10 = x1 * WORLD_HEIGHT + y0;
-        int i11 = x1 * WORLD_HEIGHT + y1;
+        int i00 = y0 * WORLD_WIDTH + wrapX(x0);
+        int i01 = y1 * WORLD_WIDTH + wrapX(x0);
+        int i10 = y0 * WORLD_WIDTH + x1;
+        int i11 = y1 * WORLD_WIDTH + x1;
 
         float v00 = (useSolidFallback && blockSolid[i00] == 1) ? fallback : field[i00];
         float v01 = (useSolidFallback && blockSolid[i01] == 1) ? fallback : field[i01];
@@ -448,6 +644,7 @@ public final class TemperatureMap implements Disposable {
     private static void sorPass(BatchScope scope, int parity, float omega) {
         float oneMinusOmega = 1.0f - omega;
         int shift = chunkShift;
+
         scope.submit(0, activeChunkCount, (startChunkIdx, endChunkIdx) -> {
             for (int i = startChunkIdx; i < endChunkIdx; i++) {
                 int packed = activeChunkIndices[i];
@@ -458,24 +655,35 @@ public final class TemperatureMap implements Disposable {
                 int startY = Math.max(1, cy << shift);
                 int endY = Math.min(WORLD_HEIGHT - 1, (cy + 1) << shift);
 
-                for (int x = startX; x < endX; x++) {
-                    int xIdx = x * WORLD_HEIGHT;
-                    int firstY = startY + ((x + startY + parity) & 1);
-                    for (int y = firstY; y < endY; y += 2) {
-                        int idx = xIdx + y;
+                for (int y = startY; y < endY; y++) {
+                    int yRow = y * WORLD_WIDTH;
+
+                    for (int x = startX; x < endX; x++) {
+                        int wx = wrapX(x);
+                        int idx = yRow + wx;
                         if (boundaryMask[idx] == 1) {
                             continue;
                         }
 
-                        int leftX = wrapX(x - 1);
-                        int rightX = wrapX(x + 1);
-                        float pL = boundaryMask[leftX * WORLD_HEIGHT + y] == 1 ? density[idx] : density[leftX * WORLD_HEIGHT + y];
-                        float pR = boundaryMask[rightX * WORLD_HEIGHT + y] == 1 ? density[idx] : density[rightX * WORLD_HEIGHT + y];
-                        float pD = (y - 1 < 0) ? density[idx] : (boundaryMask[idx - 1] == 1 ? density[idx] : density[idx - 1]);
-                        float pU = (y + 1 >= WORLD_HEIGHT) ? 0f : (boundaryMask[idx + 1] == 1 ? density[idx] : density[idx + 1]);
+                        int stepH = 1;
+                        if (((x + y + parity) & 1) != 0) {
+                            continue;
+                        }
+
+                        int leftX = wrapX(x - stepH);
+                        int rightX = wrapX(x + stepH);
+                        int idxL = yRow + leftX;
+                        int idxR = yRow + rightX;
+                        int idxD = Math.max(0, y - stepH) * WORLD_WIDTH + wx;
+                        int idxU = Math.min(WORLD_HEIGHT - 1, y + stepH) * WORLD_WIDTH + wx;
+                        float pL = boundaryMask[idxL] == 1 ? density[idx] : density[idxL];
+                        float pR = boundaryMask[idxR] == 1 ? density[idx] : density[idxR];
+                        float pD = boundaryMask[idxD] == 1 ? density[idx] : density[idxD];
+                        float pU = (y + stepH >= WORLD_HEIGHT) ? 0f : (boundaryMask[idxU] == 1 ? density[idx] : density[idxU]);
 
                         float oldP = density[idx];
-                        float newP = (divergence[idx] + pL + pR + pD + pU) * 0.25f;
+                        float divTerm = divergence[idx];
+                        float newP = (divTerm + pL + pR + pD + pU) * 0.25f;
                         density[idx] = MathUtil.fma(oneMinusOmega, oldP, omega * newP);
                     }
                 }
@@ -503,86 +711,78 @@ public final class TemperatureMap implements Disposable {
             return;
         }
 
-        final int shift = chunkShift;
-        final int mask = (1 << shift) - 1;
-        final float grav = USE_GRAVITY ? GRAVITY_STRENGTH : 0f;
-        final boolean simpleVAdvection = USE_SIMPLE_VELOCITY_ADVECTION;
-        final boolean noVelDiffusion = DISABLE_VELOCITY_DIFFUSION;
-
-        final byte[] appliedMask = new byte[chunksX * chunksY];
-        final AtomicInteger thermalChunks = new AtomicInteger(0);
-        final AtomicInteger advectionChunks = new AtomicInteger(0);
-        final boolean[] sorSimplified = {false};
-
-        scope.submit(0, chunksX * chunksY, (start, end) -> {
-            for (int i = start; i < end; i++) {
-                int cx = i / chunksY;
-                int cy = i % chunksY;
-                int chunkStartX = cx << shift;
-                int chunkEndX = Math.min(WORLD_WIDTH, (cx + 1) << shift);
-                int chunkStartY = cy << shift;
-                int chunkEndY = Math.min(WORLD_HEIGHT, (cy + 1) << shift);
-                for (int x = chunkStartX; x < chunkEndX; x++) {
-                    int xIdx = x * WORLD_HEIGHT;
-                    int realX = wrapX(x);
-                    for (int y = chunkStartY; y < chunkEndY; y++) {
-                        int idx = xIdx + y;
-                        boolean solid = world.isBlockType(realX, y, Block.Type.SOLID);
-                        blockSolid[idx] = solid ? (byte) 1 : 0;
-                        boundaryMask[idx] = (y <= 0 || y >= WORLD_HEIGHT - 1 || solid) ? (byte) 1 : 0;
-                    }
-                }
+        if (USE_GPU_THERMAL) {
+            gpuTickStartNs = frameStartNanos;
+            updateLivingEntityGpuFlush();
+            TempMapGpuHost host = gpuHost;
+            if (host != null && host.isInited()) {
+                flushGpuTempDirty(host);
+            } else {
+                gpuTempDirtyCount = 0;
+                gpuStaticDirtyCount = 0;
             }
-        });
+            if (gpuTick()) {
+                accumFpsBookkeeping(frameStartNanos);
+                return;
+            }
 
-        final boolean simplifyThermal = simplifyThisFrame && SIMPLIFY_THERMAL;
-        final int thermalParity = simplifyThermal ? currentParity : -1;
+            syncGpuDensityIfStale();
+        }
+
+        int shift = chunkShift;
+        int mask = (1 << shift) - 1;
+        float grav = USE_GRAVITY ? GRAVITY_STRENGTH : 0f;
+        boolean simpleVAdvection = USE_SIMPLE_VELOCITY_ADVECTION;
+        boolean noVelDiffusion = DISABLE_VELOCITY_DIFFUSION;
+
+        recomputeSunFactors();
+
+        boolean simplifyThermal = simplifyThisFrame && SIMPLIFY_THERMAL;
+        int thermalParity = simplifyThermal ? currentParity : -1;
         scope.submit(0, activeChunkCount, (startChunkIdx, endChunkIdx) -> {
             for (int i = startChunkIdx; i < endChunkIdx; i++) {
                 int packed = activeChunkIndices[i];
                 int cx = packed >> 16;
                 int cy = packed & 0xFFFF;
-                int chunkIdx = cx * chunksY + cy;
                 int startX = cx << shift;
                 int endX = Math.min(WORLD_WIDTH, (cx + 1) << shift);
                 int startY = Math.max(0, cy << shift);
                 int endY = Math.min(WORLD_HEIGHT, (cy + 1) << shift);
 
-                boolean chunkGotThermal = false;
-                for (int x = startX; x < endX; x++) {
-                    int xIdx = x * WORLD_HEIGHT;
-                    int realX = wrapX(x);
-                    for (int y = startY; y < endY; y++) {
-                        int idx = xIdx + y;
+                for (int y = startY; y < endY; y++) {
+                    int yRow = y * WORLD_WIDTH;
+                    int yRowD = (y - 1) * WORLD_WIDTH;
+                    int yRowU = (y + 1) * WORLD_WIDTH;
+                    for (int x = startX; x < endX; x++) {
+                        int wx = wrapX(x);
+                        int idx = yRow + wx;
 
                         int leftX = wrapX(x - 1);
                         int rightX = wrapX(x + 1);
-                        int idxL = leftX * WORLD_HEIGHT + y;
-                        int idxR = rightX * WORLD_HEIGHT + y;
+                        int idxL = yRow + leftX;
+                        int idxR = yRow + rightX;
 
                         boolean cellThermalSimplified = simplifyThermal && ((x + y) & 1) == thermalParity;
-                        if (cellThermalSimplified) {
-                            chunkGotThermal = true;
-                        }
 
                         boolean isSolidA = blockSolid[idx] == 1;
-                        Block blockA = world.getBlock(realX, y);
+                        float capA = capProp[idx];
+                        float condA = condRawProp[idx];
                         float tempA = temps[idx];
                         float totalFlux = 0f;
 
                         if (!cellThermalSimplified) {
-                            totalFlux += getFaceConductance(blockA, world.getBlock(leftX, y)) * (temps[idxL] - tempA);
-                            totalFlux += getFaceConductance(blockA, world.getBlock(rightX, y)) * (temps[idxR] - tempA);
+                            totalFlux += faceConductanceRaw(condA, capA, condRawProp[idxL], capProp[idxL]) * (temps[idxL] - tempA);
+                            totalFlux += faceConductanceRaw(condA, capA, condRawProp[idxR], capProp[idxR]) * (temps[idxR] - tempA);
 
-                            if (y > 0) {
-                                int idxD = idx - 1;
-                                totalFlux += getFaceConductance(blockA, world.getBlock(realX, y - 1)) * (temps[idxD] - tempA);
+                            if (y >= 1) {
+                                int idxD = (y - 1) * WORLD_WIDTH + wx;
+                                totalFlux += faceConductanceRaw(condA, capA, condRawProp[idxD], capProp[idxD]) * (temps[idxD] - tempA);
                             } else {
                                 totalFlux -= COND_GROUND * tempA;
                             }
-                            if (y < WORLD_HEIGHT - 1) {
-                                int idxU = idx + 1;
-                                totalFlux += getFaceConductance(blockA, world.getBlock(realX, y + 1)) * (temps[idxU] - tempA);
+                            if (y + 1 < WORLD_HEIGHT) {
+                                int idxU = (y + 1) * WORLD_WIDTH + wx;
+                                totalFlux += faceConductanceRaw(condA, capA, condRawProp[idxU], capProp[idxU]) * (temps[idxU] - tempA);
                             } else {
                                 totalFlux -= COND_SKY * tempA;
                             }
@@ -593,12 +793,12 @@ public final class TemperatureMap implements Disposable {
                             }
                         }
 
-                        float currentT = cellThermalSimplified ? tempA : MathUtil.fma(totalFlux * DT, 1f / blockCapacity(blockA), tempA);
+                        float currentT = cellThermalSimplified ? tempA : MathUtil.fma(totalFlux * DT, 1f / capA, tempA);
                         if (y == WORLD_HEIGHT - 1) {
                             currentT = 0f;
                         }
 
-                        if (USE_ATMOSPHERIC_COOLING && !isSolidA && y >= world.surfaces[realX]) {
+                        if (USE_ATMOSPHERIC_COOLING && !isSolidA && y >= world.surfaces[wx]) {
                             float heightFraction = (float) y / (WORLD_HEIGHT - 1);
                             float heightFactor = heightFraction * heightFraction;
                             float coolingRate = ATMOSPHERIC_COOLING_RATE / (WORLD_HEIGHT / 1000.0f);
@@ -606,13 +806,14 @@ public final class TemperatureMap implements Disposable {
                             currentT = Math.max(currentT - cooling, SPACE_TEMP);
                         }
 
-                        int surfaceY = world.surfaces[realX];
-                        int blockY = surfaceY - 1;
-                        if (isSolidA && y == blockY) {
-                            Block block = world.getBlock(realX, y);
+                        if (surfProp[idx] == 1) {
+                            Block block = resolveBlock(wx, y);
+                            if (block == null) {
+                                block = Block.AIR;
+                            }
 
                             if (USE_RADIATIVE_COOLING) {
-                                float emissivity = block.emissivity / 100.0f;
+                                float emissivity = emisProp[idx];
                                 float T_kelvin = Math.max(currentT + 270.0f, 1.0f);
                                 float T2 = T_kelvin * T_kelvin;
                                 float T4 = T2 * T2;
@@ -623,13 +824,8 @@ public final class TemperatureMap implements Disposable {
                             }
 
                             if (USE_SOLAR_HEATING) {
-                                float albedo = block.albedo / 100.0f;
-                                float effectiveWidth = WORLD_WIDTH - COPY_SIZE;
-                                float deltaX = (float) (Sun.globalTime - x);
-                                float angle = (deltaX / effectiveWidth) * 2.0f * (float)Math.PI;
-                                float cosAngle = (float)Math.cos(angle);
-                                float angleFactor = (float)Math.acos(cosAngle) / (float)Math.PI;
-                                float sunFactor = 1.0f - angleFactor;
+                                float albedo = albedoProp[idx];
+                                float sunFactor = sunFactorW[x];
                                 float heatGain = SOLAR_FLUX * (1.0f - albedo) * sunFactor * DT;
                                 float heatCapacity = Math.max((float)block.thermalCapacity * 1000.0f, 1.0f);
                                 currentT += heatGain / heatCapacity;
@@ -683,14 +879,14 @@ public final class TemperatureMap implements Disposable {
                                 vySum += vy[idxR] * VELOCITY_DIFFUSION;
                                 vCount += VELOCITY_DIFFUSION;
                             }
-                            if (y > 0 && boundaryMask[idx - 1] == 0) {
-                                vxSum += vx[idx - 1] * VELOCITY_DIFFUSION;
-                                vySum += vy[idx - 1] * VELOCITY_DIFFUSION;
+                            if (y > 0 && boundaryMask[yRowD + wx] == 0) {
+                                vxSum += vx[yRowD + wx] * VELOCITY_DIFFUSION;
+                                vySum += vy[yRowD + wx] * VELOCITY_DIFFUSION;
                                 vCount += VELOCITY_DIFFUSION;
                             }
-                            if (y < WORLD_HEIGHT - 1 && boundaryMask[idx + 1] == 0) {
-                                vxSum += vx[idx + 1] * VELOCITY_DIFFUSION;
-                                vySum += vy[idx + 1] * VELOCITY_DIFFUSION;
+                            if (y < WORLD_HEIGHT - 1 && boundaryMask[yRowU + wx] == 0) {
+                                vxSum += vx[yRowU + wx] * VELOCITY_DIFFUSION;
+                                vySum += vy[yRowU + wx] * VELOCITY_DIFFUSION;
                                 vCount += VELOCITY_DIFFUSION;
                             }
                             float invVCount = 1.0f / vCount;
@@ -700,8 +896,7 @@ public final class TemperatureMap implements Disposable {
                         if (USE_GRAVITY) {
                             nextVy += grav;
                         }
-
-                        if (y > 0 && blockSolid[idx - 1] == 1 && nextVy < 0) {
+                        if (y > 0 && blockSolid[yRowD + wx] == 1 && nextVy < 0f) {
                             float fallSpeed = Math.abs(nextVy);
                             nextVy = 0f;
                             float splashBoost = fallSpeed * 1.8f;
@@ -753,10 +948,6 @@ public final class TemperatureMap implements Disposable {
                         }
                     }
                 }
-                if (chunkGotThermal) {
-                    appliedMask[chunkIdx] |= MASK_THERMAL;
-                    thermalChunks.incrementAndGet();
-                }
             }
         });
 
@@ -778,7 +969,7 @@ public final class TemperatureMap implements Disposable {
                 int nextCx = (cx + 1) % chunksX;
 
                 for (int y = startY; y < endY; y++) {
-                    int idx = startX * WORLD_HEIGHT + y;
+                    int idx = y * WORLD_WIDTH + wrapX(startX);
                     if (boundaryMask[idx] == 0 &&
                             (Math.abs(temps[idx]) > CHUNK_SPREAD_TEMP_THRESHOLD ||
                                     Math.abs(vx[idx]) > SLEEP_VELOCITY_THRESHOLD ||
@@ -789,7 +980,7 @@ public final class TemperatureMap implements Disposable {
                 }
                 int rightX = endX - 1;
                 for (int y = startY; y < endY; y++) {
-                    int idx = rightX * WORLD_HEIGHT + y;
+                    int idx = y * WORLD_WIDTH + wrapX(rightX);
                     if (boundaryMask[idx] == 0 &&
                             (Math.abs(temps[idx]) > CHUNK_SPREAD_TEMP_THRESHOLD ||
                                     Math.abs(vx[idx]) > SLEEP_VELOCITY_THRESHOLD ||
@@ -800,7 +991,7 @@ public final class TemperatureMap implements Disposable {
                 }
                 if (startY > 0) {
                     for (int x = startX; x < endX; x++) {
-                        int idx = x * WORLD_HEIGHT + startY;
+                        int idx = startY * WORLD_WIDTH + wrapX(x);
                         if (boundaryMask[idx] == 0 &&
                                 (Math.abs(temps[idx]) > CHUNK_SPREAD_TEMP_THRESHOLD ||
                                         Math.abs(vx[idx]) > SLEEP_VELOCITY_THRESHOLD ||
@@ -813,7 +1004,7 @@ public final class TemperatureMap implements Disposable {
                 if (endY < WORLD_HEIGHT) {
                     int upY = endY - 1;
                     for (int x = startX; x < endX; x++) {
-                        int idx = x * WORLD_HEIGHT + upY;
+                        int idx = upY * WORLD_WIDTH + wrapX(x);
                         if (boundaryMask[idx] == 0 &&
                                 (Math.abs(temps[idx]) > CHUNK_SPREAD_TEMP_THRESHOLD ||
                                         Math.abs(vx[idx]) > SLEEP_VELOCITY_THRESHOLD ||
@@ -826,26 +1017,15 @@ public final class TemperatureMap implements Disposable {
             }
         });
 
-        int minCx = chunksX;
-        int maxCx = -1;
-        int minCy = chunksY;
-        int maxCy = -1;
+        int minCx = chunksX, maxCx = -1, minCy = chunksY, maxCy = -1;
         for (int i = 0; i < activeChunkCount; i++) {
             int packed = activeChunkIndices[i];
             int cx = packed >> 16;
             int cy = packed & 0xFFFF;
-            if (cx < minCx) {
-                minCx = cx;
-            }
-            if (cx > maxCx) {
-                maxCx = cx;
-            }
-            if (cy < minCy) {
-                minCy = cy;
-            }
-            if (cy > maxCy) {
-                maxCy = cy;
-            }
+            minCx = Math.min(minCx, cx);
+            maxCx = Math.max(maxCx, cx);
+            minCy = Math.min(minCy, cy);
+            maxCy = Math.max(maxCy, cy);
         }
 
         if (maxCx != -1) {
@@ -854,9 +1034,9 @@ public final class TemperatureMap implements Disposable {
 
             if (simplifyThisFrame && SIMPLIFY_SOR) {
                 iterations = Math.max(SOR_MIN_ITERATIONS, iterations >> 1);
-                sorSimplified[0] = true;
             }
 
+            float divergenceScale = -0.5f * PRESSURE_K / DT;
             scope.submit(0, activeChunkCount, (startChunkIdx, endChunkIdx) -> {
                 for (int i = startChunkIdx; i < endChunkIdx; i++) {
                     int packed = activeChunkIndices[i];
@@ -867,23 +1047,61 @@ public final class TemperatureMap implements Disposable {
                     int startY = Math.max(1, cy << shift);
                     int endY = Math.min(WORLD_HEIGHT - 1, (cy + 1) << shift);
 
-                    for (int x = startX; x < endX; x++) {
-                        int xIdx = x * WORLD_HEIGHT;
-                        for (int y = startY; y < endY; y++) {
-                            int idx = xIdx + y;
+                    for (int y = startY; y < endY; y++) {
+                        int yRow = y * WORLD_WIDTH;
+
+                        for (int x = startX; x < endX; x++) {
+                            int wx = wrapX(x);
+                            int idx = yRow + wx;
                             if (boundaryMask[idx] == 1) {
                                 density[idx] = 0;
                                 divergence[idx] = 0;
                                 continue;
                             }
-                            int leftX = wrapX(x - 1);
-                            int rightX = wrapX(x + 1);
-                            float vxL = boundaryMask[leftX * WORLD_HEIGHT + y] == 1 ? 0f : vx[leftX * WORLD_HEIGHT + y];
-                            float vxR = boundaryMask[rightX * WORLD_HEIGHT + y] == 1 ? 0f : vx[rightX * WORLD_HEIGHT + y];
-                            float vyU = (y + 1 >= WORLD_HEIGHT) ? 0f : (boundaryMask[idx + 1] == 1 ? 0f : vy[idx + 1]);
-                            float vyD = boundaryMask[idx - 1] == 1 ? 0f : vy[idx - 1];
+                            int stepH = 1;
+                            int leftX = wrapX(x - stepH);
+                            int rightX = wrapX(x + stepH);
+                            int idxL = yRow + leftX;
+                            int idxR = yRow + rightX;
+                            int idxD = Math.max(0, y - stepH) * WORLD_WIDTH + wx;
+                            int idxU = Math.min(WORLD_HEIGHT - 1, y + stepH) * WORLD_WIDTH + wx;
+                            float dVx, dVy;
 
-                            divergence[idx] = DIVERGENCE * ((vxR - vxL) + (vyU - vyD));
+                            //чем гуще лес иф елс иф елс иф елс..
+                            if (USE_FIXED_BOUNDARY_DIV) {
+                                float vxL = boundaryMask[idxL] == 1 ? 0f : vx[idxL];
+                                float vxR = boundaryMask[idxR] == 1 ? 0f : vx[idxR];
+                                dVx = vxR - vxL;
+                                float vyD = boundaryMask[idxD] == 1 ? 0f : vy[idxD];
+                                float vyU = (y + stepH >= WORLD_HEIGHT || boundaryMask[idxU] == 1) ? 0f : vy[idxU];
+                                dVy = vyU - vyD;
+                            } else {
+                                if (boundaryMask[idxR] == 1) {
+                                    dVx = boundaryMask[idxL] == 1 ? 0f : (vx[idx] - vx[idxL]);
+                                } else if (boundaryMask[idxL] == 1) {
+                                    dVx = vx[idxR] - vx[idx];
+                                } else {
+                                    dVx = vx[idxR] - vx[idxL];
+                                }
+                                if (y + stepH >= WORLD_HEIGHT || boundaryMask[idxU] == 1) {
+                                    dVy = boundaryMask[idxD] == 1 ? 0f : vy[idx] - vy[idxD];
+                                } else if (boundaryMask[idxD] == 1) {
+                                    dVy = vy[idxU] - vy[idx];
+                                } else {
+                                    dVy = vy[idxU] - vy[idxD];
+                                }
+                            }
+
+                            float divVal = (divergenceScale * stepH) * (dVx + dVy);
+                            if (THERMAL_EXPANSION != 0f) {
+                                int surfaceY = (world != null && world.surfaces != null && wx < world.surfaces.length)
+                                        ? world.surfaces[wx] : WORLD_HEIGHT;
+                                if (y < surfaceY) {
+                                    float delta = (temps[idx] - REF_TEMP) / Math.max(TEMP_SCALE, 1f);
+                                    divVal += (stepH * THERMAL_EXPANSION) * TEMP_SCALE * (float) Math.tanh(delta);
+                                }
+                            }
+                            divergence[idx] = divVal;
                             density[idx] *= PRESSURE_DECAY;
                             if (Math.abs(density[idx]) < SLEEP_PRESSURE_THRESHOLD) {
                                 density[idx] = 0f;
@@ -909,57 +1127,59 @@ public final class TemperatureMap implements Disposable {
                     int startY = Math.max(1, cy << shift);
                     int endY = Math.min(WORLD_HEIGHT - 1, (cy + 1) << shift);
 
-                    for (int x = startX; x < endX; x++) {
-                        int xIdx = x * WORLD_HEIGHT;
-                        for (int y = startY; y < endY; y++) {
-                            int idx = xIdx + y;
+                    for (int y = startY; y < endY; y++) {
+                        int yRow = y * WORLD_WIDTH;
+
+                        for (int x = startX; x < endX; x++) {
+                            int wx = wrapX(x);
+                            int idx = yRow + wx;
                             if (boundaryMask[idx] == 1) {
                                 continue;
                             }
 
-                            int leftX = wrapX(x - 1);
-                            int rightX = wrapX(x + 1);
-                            float pL = boundaryMask[leftX * WORLD_HEIGHT + y] == 1 ? density[idx] : density[leftX * WORLD_HEIGHT + y];
-                            float pR = boundaryMask[rightX * WORLD_HEIGHT + y] == 1 ? density[idx] : density[rightX * WORLD_HEIGHT + y];
-                            float pD = (y - 1 < 0) ? density[idx] : (boundaryMask[idx - 1] == 1 ? density[idx] : density[idx - 1]);
-                            float pU = (y + 1 >= WORLD_HEIGHT) ? 0f : (boundaryMask[idx + 1] == 1 ? density[idx] : density[idx + 1]);
+                            int stepH = 1;
+                            int leftX = wrapX(x - stepH);
+                            int rightX = wrapX(x + stepH);
+                            int idxL = yRow + leftX;
+                            int idxR = yRow + rightX;
+                            int idxD = Math.max(0, y - stepH) * WORLD_WIDTH + wx;
+                            int idxU = Math.min(WORLD_HEIGHT - 1, y + stepH) * WORLD_WIDTH + wx;
+                            float pL = boundaryMask[idxL] == 1 ? density[idx] : density[idxL];
+                            float pR = boundaryMask[idxR] == 1 ? density[idx] : density[idxR];
+                            float pD = boundaryMask[idxD] == 1 ? density[idx] : density[idxD];
+                            float pU = (y + stepH >= WORLD_HEIGHT) ? 0f : (boundaryMask[idxU] == 1 ? density[idx] : density[idxU]);
 
-                            vx[idx] = MathUtil.fma(-PRESSURE_GRAD, pR - pL, vx[idx]);
-                            vy[idx] = MathUtil.fma(-PRESSURE_GRAD, pU - pD, vy[idx]);
+                            float gradP = PRESSURE_GRAD;
+                            vx[idx] = MathUtil.fma(-gradP, pR - pL, vx[idx]);
+                            vy[idx] = MathUtil.fma(-gradP, pU - pD, vy[idx]);
 
-                            if (!Float.isFinite(vx[idx])) {
-                                vx[idx] = 0f;
-                            }
-                            if (!Float.isFinite(vy[idx])) {
-                                vy[idx] = 0f;
-                            }
                             if (!Float.isFinite(density[idx])) {
                                 density[idx] = 0f;
                             }
+
                         }
                     }
                 }
             });
         }
 
-        final boolean simplifyAdvection = simplifyThisFrame && (SIMPLIFY_TEMPERATURE_ADVECTION || SIMPLIFY_VELOCITY_ADVECTION);
-        final int advectionParity = simplifyAdvection ? currentParity : -1;
+        boolean simplifyAdvection = simplifyThisFrame && (SIMPLIFY_TEMPERATURE_ADVECTION || SIMPLIFY_VELOCITY_ADVECTION);
+        int advectionParity = simplifyAdvection ? currentParity : -1;
         scope.submit(0, activeChunkCount, (startChunkIdx, endChunkIdx) -> {
             for (int i = startChunkIdx; i < endChunkIdx; i++) {
                 int packed = activeChunkIndices[i];
                 int cx = packed >> 16;
                 int cy = packed & 0xFFFF;
-                int chunkIdx = cx * chunksY + cy;
                 int startX = cx << shift;
                 int endX = Math.min(WORLD_WIDTH, (cx + 1) << shift);
                 int startY = Math.max(0, cy << shift);
                 int endY = Math.min(WORLD_HEIGHT, (cy + 1) << shift);
 
-                boolean chunkGotAdvection = false;
-                for (int x = startX; x < endX; x++) {
-                    int xIdx = x * WORLD_HEIGHT;
-                    for (int y = startY; y < endY; y++) {
-                        int idx = xIdx + y;
+                for (int y = startY; y < endY; y++) {
+                    int yRow = y * WORLD_WIDTH;
+                    for (int x = startX; x < endX; x++) {
+                        int wx = wrapX(x);
+                        int idx = yRow + wx;
 
                         if (blockSolid[idx] == 1 || boundaryMask[idx] == 1) {
                             tempsNext[idx] = (y == WORLD_HEIGHT - 1) ? 0f : temps[idx];
@@ -976,12 +1196,9 @@ public final class TemperatureMap implements Disposable {
                         }
 
                         boolean cellAdvectionSimplified = simplifyAdvection && ((x + y) & 1) == advectionParity;
-                        if (cellAdvectionSimplified) {
-                            chunkGotAdvection = true;
-                        }
 
                         float rawRayY = y - vyHere * DT;
-                        float rayY = clamp(rawRayY, 0.5f, WORLD_HEIGHT - 1.5f);
+                        float rayY = Math.clamp(rawRayY, 0.5f, WORLD_HEIGHT - 1.5f);
 
                         double rayX = (x - (double) vxHere * DT) % WORLD_WIDTH;
                         if (rayX < 0) {
@@ -992,9 +1209,9 @@ public final class TemperatureMap implements Disposable {
                             tempsNext[idx] = sampleWithCorrection(temps, idx, x, y, rayX, rayY, true, temps[idx]);
 
                             if (simpleVAdvection) {
-                                int srcX = Math.floorMod((int)(x - vxHere * DT + 0.5f), WORLD_WIDTH);
-                                int srcY = clamp((int)(y - vyHere * DT + 0.5f), 1, WORLD_HEIGHT - 2);
-                                int srcIdx = srcX * WORLD_HEIGHT + srcY;
+                                int srcX = Math.floorMod((int)(rayX + 0.5), WORLD_WIDTH);
+                                int srcY = Math.clamp((int)(rayY + 0.5f), 1, WORLD_HEIGHT - 2);
+                                int srcIdx = srcY * WORLD_WIDTH + srcX;
                                 if (blockSolid[srcIdx] == 1) {
                                     vxNext[idx] = 0;
                                     vyNext[idx] = 0;
@@ -1008,9 +1225,9 @@ public final class TemperatureMap implements Disposable {
                             }
                         } else {
                             if (SIMPLIFY_TEMPERATURE_ADVECTION) {
-                                int srcX = Math.floorMod((int)(x - vxHere * DT + 0.5f), WORLD_WIDTH);
-                                int srcY = clamp((int)(y - vyHere * DT + 0.5f), 0, WORLD_HEIGHT - 1);
-                                int srcIdx = srcX * WORLD_HEIGHT + srcY;
+                                int srcX = Math.floorMod((int)(rayX + 0.5), WORLD_WIDTH);
+                                int srcY = Math.clamp((int)(rayY + 0.5f), 0, WORLD_HEIGHT - 1);
+                                int srcIdx = srcY * WORLD_WIDTH + srcX;
                                 tempsNext[idx] = blockSolid[srcIdx] == 1 ? temps[idx] : temps[srcIdx];
                             } else {
                                 tempsNext[idx] = sampleWithCorrection(temps, idx, x, y, rayX, rayY, true, temps[idx]);
@@ -1018,8 +1235,8 @@ public final class TemperatureMap implements Disposable {
 
                             if (SIMPLIFY_VELOCITY_ADVECTION) {
                                 int srcX = Math.floorMod((int)(x - vxHere * DT + 0.5f), WORLD_WIDTH);
-                                int srcY = clamp((int)(y - vyHere * DT + 0.5f), 1, WORLD_HEIGHT - 2);
-                                int srcIdx = srcX * WORLD_HEIGHT + srcY;
+                                int srcY = Math.clamp((int)(y - vyHere * DT + 0.5f), 1, WORLD_HEIGHT - 2);
+                                int srcIdx = srcY * WORLD_WIDTH + srcX;
                                 if (blockSolid[srcIdx] == 1) {
                                     vxNext[idx] = 0;
                                     vyNext[idx] = 0;
@@ -1033,10 +1250,6 @@ public final class TemperatureMap implements Disposable {
                             }
                         }
                     }
-                }
-                if (chunkGotAdvection) {
-                    appliedMask[chunkIdx] |= MASK_ADVECTION;
-                    advectionChunks.incrementAndGet();
                 }
             }
         });
@@ -1063,6 +1276,248 @@ public final class TemperatureMap implements Disposable {
         }
     }
 
+    static boolean gpuTick() {
+        TempMapGpuHost host = gpuHost;
+        if (host == null || !host.isInited()) {
+            return false;
+        }
+        try {
+            host.ensureShaders();
+            if (gpuStaticDirty) {
+                uploadGpuStatic(host);
+                gpuStaticDirty = false;
+                gpuStaticDirtyCount = 0;
+            } else if (gpuStaticDirtyCount > 0) {
+                flushGpuStaticCells(host);
+            }
+            if (!host.isResident()) {
+                host.uploadDynamic(temps, vx, vy, density, divergence);
+            }
+            recomputeSunFactors();
+
+            if (HAZE_MODE == 2) {
+                host.dispatchHazeMedium(host.kernel("hazeMedium"), HAZE_DELTA_HOLD, HAZE_AGE_MAX, frameCounter & 3, HAZE_PREV_OFFSET, HAZE_PREV_SCALE);
+            }
+
+            host.dispatchThermalK(host.kernel("thermalBuoyancy"), DT,
+                    new TempMapGpuHost.ThermalConsts(BUOYANCY_K, USE_GRAVITY ? GRAVITY_STRENGTH : 0f,
+                            DAMPING, DISABLE_VELOCITY_DIFFUSION ? 0f : VELOCITY_DIFFUSION,
+                            VELOCITY_CUTOFF, COND_SKY, COND_GROUND, 0f, SPACE_TEMP,
+                            CONDUCTIVITY_SCALE, CAPACITY_SCALE,
+                            USE_COOLING ? 1 : 0,
+                            USE_ATMOSPHERIC_COOLING ? 1 : 0,
+                            ATMOSPHERIC_COOLING_RATE / (WORLD_HEIGHT / 1000.0f),
+                            USE_RADIATIVE_COOLING ? 1 : 0,
+                            RADIATIVE_COOLING_RATE,
+                            RADIATIVE_T_REF * RADIATIVE_T_REF * RADIATIVE_T_REF * RADIATIVE_T_REF,
+                            USE_SOLAR_HEATING ? 1 : 0,
+                            SOLAR_FLUX,
+                            DISABLE_VELOCITY_DIFFUSION ? 1 : 0),
+                    COOLING_SLOPE, 1);
+
+            host.swap();
+
+            runGpuPressureAndAdvection(host);
+
+            host.swap();
+
+            if (HAZE_MODE == 1) {
+                host.dispatchHazeEma(host.kernel("hazeEma"), (float) (1.0 - Math.exp(-DT / HAZE_TAU_SECONDS)), HAZE_VAR_CLAMP, HAZE_HOLD_SIGMA, HAZE_HOLD_TICKS);
+            }
+
+            if (GPU_FULL_READBACK) {
+                host.downloadCurrent(temps, vx, vy);
+                gpuDensityStale = true;
+                gpuTempDirtyCount = 0;
+                publishTempSnapshotLazy();
+            }
+            long frameTime = System.nanoTime() - gpuTickStartNs;
+            avgFrameTimeNs = avgFrameTimeNs * 0.9f + frameTime * 0.1f;
+            return true;
+        } catch (Exception e) {
+            Application.log.error(e);
+            return false;
+        }
+    }
+
+    public static boolean GPU_FULL_READBACK = false;
+
+    public static TempMapGpuHost gpuHost() {
+        return gpuHost;
+    }
+
+    public static int worldWidth() {
+        return WORLD_WIDTH;
+    }
+
+    public static int worldHeight() {
+        return WORLD_HEIGHT;
+    }
+
+    public static void syncViewport(int minX, int minY, int rw, int rh) {
+        if (!USE_GPU_THERMAL || gpuHost == null || !gpuHost.isInited() || GPU_FULL_READBACK) {
+            return;
+        }
+        int w = WORLD_WIDTH;
+        int h = WORLD_HEIGHT;
+        int clampedX = Math.clamp(minX, 0, w - 1);
+        int clampedY = Math.clamp(minY, 0, h - 1);
+        int clampedW = Math.min(rw, w - clampedX);
+        int clampedH = Math.min(rh, h - clampedY);
+        if (clampedW <= 0 || clampedH <= 0) {
+            return;
+        }
+        gpuHost.readbackTempRegion(clampedX, clampedY, clampedW, clampedH, temps, w, clampedY * w + clampedX);
+    }
+
+    private static void flushGpuStaticCells(TempMapGpuHost host) {
+        int count = gpuStaticDirtyCount;
+        gpuStaticDirtyCount = 0;
+        for (int k = 0; k < count; k++) {
+            int idx = gpuStaticDirtyIdx[k];
+            if (idx < 0 || idx >= blockSolid.length) {
+                continue;
+            }
+            host.uploadStaticCell(idx, blockSolid[idx], boundaryMask[idx],
+                    Math.round(condProp[idx] / CONDUCTIVITY_SCALE),
+                    Math.round(capProp[idx] / CAPACITY_SCALE), surfProp[idx],
+                    emisProp[idx], albedoProp[idx]);
+        }
+    }
+
+    static void flushGpuTempDirty(TempMapGpuHost host) {
+        int count = gpuTempDirtyCount;
+        if (count == 0) {
+            return;
+        }
+        gpuTempDirtyCount = 0;
+        int[] idx = gpuTempDirtyIdx;
+        java.util.Arrays.sort(idx, 0, count);
+        int uniq = 0;
+        for (int k = 0; k < count; k++) {
+            if (k == 0 || idx[k] != idx[k - 1]) {
+                idx[uniq++] = idx[k];
+            }
+        }
+
+        if (uniq > temps.length / 2) {
+            host.uploadDynamic(temps, vx, vy, density, divergence);
+            return;
+        }
+        host.uploadTempCells(idx, temps, uniq);
+    }
+
+    private static long gpuTickStartNs;
+
+    private static void accumFpsBookkeeping(long frameStartNanos) {
+        long frameTime = System.nanoTime() - frameStartNanos;
+        avgFrameTimeNs = avgFrameTimeNs * 0.9f + frameTime * 0.1f;
+        if (frameTime < MAX_FRAME_BUDGET_NANOS * 0.8f) {
+            consecutiveGoodFrames++;
+        } else {
+            consecutiveGoodFrames = 0;
+        }
+        if (consecutiveGoodFrames >= 3) {
+            simplifyNextFrame = false;
+            avgFrameTimeNs *= 0.5f;
+            consecutiveGoodFrames = 0;
+        } else {
+            simplifyNextFrame = avgFrameTimeNs > MAX_FRAME_BUDGET_NANOS;
+        }
+    }
+
+    private static void copyPlane(float[] dst, float[] src) {
+        System.arraycopy(src, 0, dst, 0, src.length);
+    }
+
+    private static void uploadGpuStatic(TempMapGpuHost host) {
+        int n = WORLD_WIDTH * WORLD_HEIGHT;
+        int[] cond = new int[n];
+        int[] cap = new int[n];
+        int[] surf = new int[n];
+        for (int i = 0; i < n; i++) {
+            cond[i] = Math.round(condProp[i] / CONDUCTIVITY_SCALE);
+            cap[i] = Math.round(capProp[i] / CAPACITY_SCALE);
+            surf[i] = surfProp[i];
+        }
+        int[] surfs = (world != null && world.surfaces != null) ? world.surfaces : null;
+        host.uploadStatic(blockSolid, boundaryMask, cond, cap, surf, surfs);
+        host.uploadStaticOptics(emisProp, albedoProp);
+        host.uploadSunFactors(sunFactorW);
+    }
+
+    private static void runGpuPressureAndAdvection(TempMapGpuHost host) {
+        TempMapGpuHost.PressureConsts pc = TempMapGpuHost.PressureConsts.current();
+        host.dispatchPrePressureK(host.kernel("prePressure"), pc);
+        int activeDiameter = estimateActiveDiameter();
+        int iterations = adaptiveIterations(Math.max(activeDiameter, 64));
+        for (int iter = 0; iter < iterations; iter++) {
+            float omega = (iter == 0) ? FIRST_SOR_OMEGA : SOR_OMEGA;
+            host.dispatchSorK(host.kernel("sor"), omega, 0);
+            host.dispatchSorK(host.kernel("sor"), omega, 1);
+        }
+        host.dispatchGradientK(host.kernel("pressureGradient"), DT, PRESSURE_GRAD);
+        host.swapVxVy();
+        host.dispatchAdvectionK(host.kernel("advection"), DT);
+    }
+
+    private static int estimateActiveDiameter() {
+        if (activeChunkCount == 0) {
+            return 64;
+        }
+        int minCx = chunksX, maxCx = -1, minCy = chunksY, maxCy = -1;
+        for (int i = 0; i < activeChunkCount; i++) {
+            int packed = activeChunkIndices[i];
+            int cx = packed >> 16;
+            int cy = packed & 0xFFFF;
+
+            minCx = Math.min(minCx, cx);
+            maxCx = Math.max(maxCx, cx);
+            minCy = Math.min(minCy, cy);
+            maxCy = Math.max(maxCy, cy);
+        }
+        return Math.max((maxCx - minCx + 1) << chunkShift, (maxCy - minCy + 1) << chunkShift);
+    }
+
+    public static boolean initGpu() {
+        GameSettings.EffectsQuality quality = gameSettings != null && gameSettings.render != null ? gameSettings.render.effectsQuality : null;
+        HAZE_MODE = quality == GameSettings.EffectsQuality.MEDIUM ? 2 : 1;
+        if (gpuHost != null && gpuHost.isInited()
+                && gpuHost.width() == WORLD_WIDTH && gpuHost.height() == WORLD_HEIGHT) {
+            return true;
+        }
+        disposeGpu();
+        try {
+            TempMapGpuHost host = new TempMapGpuHost();
+            host.init(WORLD_WIDTH, WORLD_HEIGHT);
+            host.ensureShaders();
+            gpuHost = host;
+            USE_GPU_THERMAL = true;
+            gpuStaticDirty = true;
+            gpuTempDirtyCount = 0;
+            gpuStaticDirtyCount = 0;
+            gpuDensityStale = false;
+            return true;
+        } catch (Exception e) {
+            Application.log.error(e);
+            gpuHost = null;
+            USE_GPU_THERMAL = false;
+            return false;
+        }
+    }
+
+    public static void disposeGpu() {
+        USE_GPU_THERMAL = false;
+        if (gpuHost != null) {
+            try {
+                gpuHost.dispose();
+            } catch (Exception e) {
+                Application.log.error(e);
+            }
+            gpuHost = null;
+        }
+    }
+
     private static void swapTemps() {
         publishTempSnapshot();
         float[] t = temps;
@@ -1073,31 +1528,65 @@ public final class TemperatureMap implements Disposable {
     private static volatile float[] publishedRate;
     private static volatile float[] publishedTemp;
 
+    private static float[] tempsPrevSnap;
+
     private static void publishTempSnapshot() {
-        float[] oldT = temps;
-        float[] newT = tempsNext;
-        if (oldT == null || newT == null) {
+        int n = temps == null ? 0 : temps.length;
+        if (n == 0) {
             return;
         }
-        int n = newT.length;
-        double dt;
-        if (tickDtSeconds > 0.0) {
-            dt = tickDtSeconds;
-        } else if (temperatureDt > 0f) {
-            dt = temperatureDt;
+        ensureSnapBufs(n);
+        if (!snapPrimed) {
+            System.arraycopy(temps, 0, snapTempBuf, 0, n);
+            java.util.Arrays.fill(snapRateBuf, 0f);
+            System.arraycopy(temps, 0, tempsPrevSnap, 0, n);
+            snapPrimed = true;
+            publishedRate = snapRateBuf;
+            publishedTemp = snapTempBuf;
+            return;
+        }
+        float[] oldT = tempsPrevSnap;
+        if (oldT == null || oldT.length != n) {
+            System.arraycopy(temps, 0, snapTempBuf, 0, n);
+            java.util.Arrays.fill(snapRateBuf, 0f);
         } else {
-            dt = 1.0 / Time.ONE_SECOND;
+            double dt = snapshotDt();
+            float invDt = (float) (1.0 / dt);
+            for (int i = 0; i < n; i++) {
+                snapRateBuf[i] = (temps[i] - oldT[i]) * invDt;
+            }
+            System.arraycopy(temps, 0, snapTempBuf, 0, n);
+            temperatureDt = (float) dt;
         }
-        float invDt = (float) (1.0 / dt);
-        float[] rate = new float[n];
-        float[] temp = new float[n];
-        for (int i = 0; i < n; i++) {
-            rate[i] = (newT[i] - oldT[i]) * invDt;
-            temp[i] = newT[i];
+        if (tempsPrevSnap == null || tempsPrevSnap.length != n) {
+            tempsPrevSnap = new float[n];
         }
-        publishedRate = rate;
-        publishedTemp = temp;
-        temperatureDt = (float) dt;
+        System.arraycopy(temps, 0, tempsPrevSnap, 0, n);
+        publishedRate = snapRateBuf;
+        publishedTemp = snapTempBuf;
+    }
+
+    private static void publishTempSnapshotLazy() {
+        publishTempSnapshot();
+    }
+
+    private static void ensureSnapBufs(int n) {
+        if (snapCap != n || snapTempBuf == null || snapRateBuf == null) {
+            snapTempBuf = new float[n];
+            snapRateBuf = new float[n];
+            tempsPrevSnap = new float[n];
+            snapCap = n;
+        }
+    }
+
+    private static double snapshotDt() {
+        if (tickDtSeconds > 0.0) {
+            return tickDtSeconds;
+        }
+        if (temperatureDt > 0f) {
+            return temperatureDt;
+        }
+        return 1.0 / Time.ONE_SECOND;
     }
 
     private static void swapVx() {
@@ -1132,6 +1621,10 @@ public final class TemperatureMap implements Disposable {
         float[] t = vy;
         vy = vyNext;
         vyNext = t;
+    }
+
+    private static void updateLivingEntityGpuFlush() {
+        updateLivingEntity();
     }
 
     private static void updateLivingEntity() {
@@ -1174,7 +1667,25 @@ public final class TemperatureMap implements Disposable {
     }
 
     public static float getRawPressure(int x, int y) {
+        syncGpuDensityIfStale();
         return density[pos2index(x, y)];
+    }
+
+    private static void syncGpuDensityIfStale() {
+        if (!gpuDensityStale) {
+            return;
+        }
+        TempMapGpuHost host = gpuHost;
+        if (host == null || !host.isInited()) {
+            gpuDensityStale = false;
+            return;
+        }
+        try {
+            host.downloadDensity(density);
+        } catch (Exception e) {
+            Application.log.error(e);
+        }
+        gpuDensityStale = false;
     }
 
     @Deprecated
@@ -1205,6 +1716,7 @@ public final class TemperatureMap implements Disposable {
             return;
         }
         temps[pos2index(x, y)] += temp;
+        queueGpuTempCell(x, y);
         markAreaActive(x, y, 1);
     }
 
@@ -1213,6 +1725,7 @@ public final class TemperatureMap implements Disposable {
             return;
         }
         temps[pos2index(x, y)] = temp;
+        queueGpuTempCell(x, y);
         markAreaActive(x, y, 1);
     }
 
@@ -1225,6 +1738,13 @@ public final class TemperatureMap implements Disposable {
                 Thread.currentThread().interrupt();
             } finally {
                 scheduler = null;
+            }
+        }
+        if (renderThread != null && (USE_GPU_THERMAL || gpuHost != null)) {
+            try {
+                renderThread.submit(TemperatureMap::disposeGpu).get(5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                Application.log.error(e);
             }
         }
     }
@@ -1261,6 +1781,42 @@ public final class TemperatureMap implements Disposable {
         return new Wind(force, angle);
     }
 
+    public static byte[] getBlockSolid() {
+        return blockSolid;
+    }
+
+    public static byte[] getBoundaryMask() {
+        return boundaryMask;
+    }
+
+    public static float[] getCapProp() {
+        return capProp;
+    }
+
+    public static float[] getCondProp() {
+        return condProp;
+    }
+
+    public static float[] getEmisProp() {
+        return emisProp;
+    }
+
+    public static float[] getAlbedoProp() {
+        return albedoProp;
+    }
+
+    public static byte[] getSurfProp() {
+        return surfProp;
+    }
+
+    public static float[] getSunFactorW() {
+        return sunFactorW;
+    }
+
+    public static void setUseHeadlessBlockCache(boolean v) {
+        useHeadlessBlockCache = v;
+    }
+
     public static float[] getTemps() {
         return temps;
     }
@@ -1275,5 +1831,9 @@ public final class TemperatureMap implements Disposable {
 
     public static float[] getVy() {
         return vy;
+    }
+
+    public static float[] getDivergence() {
+        return divergence;
     }
 }

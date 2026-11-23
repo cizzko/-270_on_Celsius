@@ -14,7 +14,9 @@ float round5(float v) { return floor(v * 100000.0 + 0.5) / 100000.0; }
 
 void main() {
     uint id = gl_GlobalInvocationID.x;
-    if (id >= u_entityCount) return;
+    if (id >= u_entityCount) {
+        return;
+    }
 
     uint base = id * 5u;
     int ex = int(dataIn[base+0u]);

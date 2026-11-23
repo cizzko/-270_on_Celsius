@@ -6,30 +6,39 @@ import java.nio.FloatBuffer;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.system.MemoryStack;
 
+import core.GameSettings;
 import core.PlayGameScene;
 import core.Time;
+import core.World.TempMapGpuHost;
 import core.World.TemperatureMap;
 import core.content.blocks.Block;
 import core.g2d.Fbo;
 import core.g2d.Mesh;
+import core.g2d.Shader;
 import core.g2d.Shaders;
 import core.math.Rectangle;
 import core.util.Disposable;
 
 import static core.Global.camera;
 import static core.Global.gameScene;
+import static core.Global.gameSettings;
 import static core.Global.input;
 import static core.Global.player;
 import static core.Global.world;
 import static org.lwjgl.opengl.GL46.*;
 
 public final class HeatHazePost implements Disposable {
-
     public static float RATE_LOW = 0.25f;
     public static float RATE_HIGH = 20f;
     public static final float HEMPM_FLOOR_TEMP = 600f;
     public static final float HEMPM_TEMP_RAMP = 600f;
     public static final float VIS_CUT = 0.15f;
+    public static float SIGMA_LOW = 0.05f;
+    public static float SIGMA_HIGH = 2.0f;
+    public static float DELTA_LOW = 0.05f;
+    public static float DELTA_HIGH = 2.0f;
+    public static final int AGE_MAX = 13;
+    public static final float HOLD_MIN = 0.25f;
     public static boolean enabled = true;
     public static boolean maskOverlay = false;
 
@@ -61,6 +70,13 @@ public final class HeatHazePost implements Disposable {
     private int maskLoX, maskLoY;
 
     private volatile boolean active;
+
+    public static GameSettings.EffectsQuality quality() {
+        if (gameSettings == null || gameSettings.render == null || gameSettings.render.effectsQuality == null) {
+            return GameSettings.EffectsQuality.HIGH;
+        }
+        return gameSettings.render.effectsQuality;
+    }
 
     public boolean active() {
         if (!enabled) {
@@ -106,60 +122,108 @@ public final class HeatHazePost implements Disposable {
     }
 
     public void draw() {
-        if (fbo == null || rateTex == -1 || input.fbWidth() <= 0 || input.fbHeight() <= 0) {
+        if (fbo == null || input.fbWidth() <= 0 || input.fbHeight() <= 0) {
+            return;
+        }
+        TempMapGpuHost host = TemperatureMap.gpuHost();
+        boolean useGpu = TemperatureMap.USE_GPU_THERMAL && host != null && host.isInited();
+        if (!useGpu && rateTex == -1) {
             return;
         }
 
         updateFullscreenQuad();
 
-        buildBlockQuads();
-        if (blockVertCount > 0) {
-            ensureBlockBuffers();
-            uploadBlockQuads();
+        if (!useGpu) {
+            buildBlockQuads();
+            if (blockVertCount > 0) {
+                ensureBlockBuffers();
+                uploadBlockQuads();
+            }
         }
 
         boolean blendWasEnabled = glIsEnabled(GL_BLEND);
         glDisable(GL_BLEND);
 
-        var shader = Shaders.heatHaze;
+        Shader shader = Shaders.heatHaze;
         shader.use();
         shader.setUniformTexture2d("u_scene", (short) fbo.colorTex(), 0);
-        shader.setUniformTexture2d("u_tempRate", (short) rateTex, 1);
         shader.setUniformVec2f("u_camera_origin", boundsX, boundsY);
         shader.setUniformVec2f("u_camera_size", boundsW, boundsH);
-        shader.setUniformVec2f("u_mask_origin", (float) maskLoX, (float) maskLoY);
-        shader.setUniformVec2f("u_mask_cells", (float) texCapW, (float) texCapH);
-        shader.setUniformVec2f("u_region_cells", (float) regionW, (float) regionH);
         shader.setUniformFloat("u_time", elapsed);
         shader.setUniformFloat("u_visCut", VIS_CUT);
         shader.setUniformFloat("u_zoom", camera.zoom());
+        shader.setUniformFloat("u_effectScale", quality().hazeScale);
+        shader.setUniformInt("u_hazeMode", TemperatureMap.HAZE_MODE);
+        shader.setUniformFloat("u_sigmaLow", SIGMA_LOW);
+        shader.setUniformFloat("u_sigmaHigh", SIGMA_HIGH);
+        shader.setUniformFloat("u_deltaLow", DELTA_LOW);
+        shader.setUniformFloat("u_deltaHigh", DELTA_HIGH);
+        shader.setUniformInt("u_ageMax", AGE_MAX);
+        shader.setUniformFloat("u_holdMin", HOLD_MIN);
+        shader.setUniformFloat("u_prevOffset", TemperatureMap.HAZE_PREV_OFFSET);
+        shader.setUniformFloat("u_prevScale", TemperatureMap.HAZE_PREV_SCALE);
+        TemperatureMap.HAZE_HOLD_SIGMA = SIGMA_LOW + VIS_CUT * (SIGMA_HIGH - SIGMA_LOW);
+        TemperatureMap.HAZE_DELTA_HOLD = DELTA_LOW + VIS_CUT * (DELTA_HIGH - DELTA_LOW);
+
+        if (useGpu) {
+            shader.setUniformFloat("u_useGpuHaze", 1f);
+            shader.setUniformInt("u_worldWidth", TemperatureMap.worldWidth());
+            shader.setUniformInt("u_worldHeight", TemperatureMap.worldHeight());
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, host.solidSsbo());
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, host.tInSsbo());
+            if (TemperatureMap.HAZE_MODE == 2) {
+                host.ensureHazePack();
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE, host.hazePackSsbo());
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE_HOLD, 0);
+            } else {
+                host.ensureHazeHigh();
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE, host.hazeSsbo());
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE_HOLD, host.hazeHoldSsbo());
+            }
+        } else {
+            shader.setUniformFloat("u_useGpuHaze", 0f);
+            shader.setUniformTexture2d("u_tempRate", (short) rateTex, 1);
+            shader.setUniformVec2f("u_mask_origin", (float) maskLoX, (float) maskLoY);
+            shader.setUniformVec2f("u_mask_cells", (float) texCapW, (float) texCapH);
+            shader.setUniformVec2f("u_region_cells", (float) regionW, (float) regionH);
+        }
 
         glBindVertexArray(fullscreenVao);
         try {
             glViewport(0, 0, input.fbWidth(), input.fbHeight());
-            shader.setUniformFloat("u_maskOverlay", 0f);
-            shader.setUniformFloat("u_flat", 1f);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-            if (blockVertCount > 0) {
-                glBindVertexArray(blockVao);
-                shader.setUniformFloat("u_flat", 0f);
-                glDrawArrays(GL_TRIANGLES, 0, blockVertCount);
-            }
+            if (useGpu) {
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            } else {
+                shader.setUniformFloat("u_maskOverlay", 0f);
+                shader.setUniformFloat("u_flat", 1f);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                if (blockVertCount > 0) {
+                    glBindVertexArray(blockVao);
+                    shader.setUniformFloat("u_flat", 0f);
+                    glDrawArrays(GL_TRIANGLES, 0, blockVertCount);
+                }
 
-            if (maskOverlay && blockVertCount > 0) {
-                boolean oBlend = glIsEnabled(GL_BLEND);
-                glEnable(GL_BLEND);
-                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
-                                    GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                shader.setUniformFloat("u_maskOverlay", 1f);
-                shader.setUniformFloat("u_flat", 0f);
-                glBindVertexArray(blockVao);
-                glDrawArrays(GL_TRIANGLES, 0, blockVertCount);
-                if (!oBlend) {
-                    glDisable(GL_BLEND);
+                if (maskOverlay && blockVertCount > 0) {
+                    boolean oBlend = glIsEnabled(GL_BLEND);
+                    glEnable(GL_BLEND);
+                    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                                        GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    shader.setUniformFloat("u_maskOverlay", 1f);
+                    shader.setUniformFloat("u_flat", 0f);
+                    glBindVertexArray(blockVao);
+                    glDrawArrays(GL_TRIANGLES, 0, blockVertCount);
+                    if (!oBlend) {
+                        glDisable(GL_BLEND);
+                    }
                 }
             }
         } finally {
+            if (useGpu) {
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE_HOLD, 0);
+            }
             glViewport(input.viewportX(), input.viewportY(), input.viewportWidth(), input.viewportHeight());
         }
         glBindVertexArray(0);
@@ -337,6 +401,12 @@ public final class HeatHazePost implements Disposable {
         maskLoX = loX;
         maskLoY = loY;
 
+        TempMapGpuHost host = TemperatureMap.gpuHost();
+        if (TemperatureMap.USE_GPU_THERMAL && host != null && host.isInited()) {
+            active = true;
+            return;
+        }
+
         if (rateData == null || rateData.length < w * h) {
             rateData = new float[w * h];
         }
@@ -385,6 +455,10 @@ public final class HeatHazePost implements Disposable {
 
     public void updateGpu() {
         if (!active) {
+            return;
+        }
+        TempMapGpuHost host = TemperatureMap.gpuHost();
+        if (TemperatureMap.USE_GPU_THERMAL && host != null && host.isInited()) {
             return;
         }
         ensureRateTexture(regionW, regionH);

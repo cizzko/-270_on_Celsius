@@ -21,7 +21,9 @@ float round5(float v) { return floor(v * 100000.0 + 0.5) / 100000.0; }
 
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= u_worldWidth || y >= u_worldHeight) return;
+    if (x >= u_worldWidth || y >= u_worldHeight) {
+        return;
+    }
     int idx = int(y * u_worldWidth + x);
     bool solid = s[idx] != 0;
     float capacity = max(float(cap[idx]), 1.0) / 3200.0;
@@ -61,28 +63,65 @@ void main() {
     float newT = tA + flux * u_dt / capFinal;
     tOut[idx] = round5(newT);
 
-    if (m[idx] != 0) { vxOut[idx] = 0.0; vyOut[idx] = 0.0; return; }
+    if (m[idx] != 0) {
+        vxOut[idx] = 0.0;
+        vyOut[idx] = 0.0;
+        return;
+    }
 
     float nvx, nvy;
     if (u_velocityDiffusion <= 0.0) {
         nvx = vxIn[idx];
         nvy = vyIn[idx] + newT * u_buoyancyK;
-        nvx *= u_damping; nvy *= u_damping;
+        nvx *= u_damping;
+        nvy *= u_damping;
     } else {
-        float vxSum = vxIn[idx]; float vySum = vyIn[idx]; float vCount = 1.0;
-        if (m[idxL] == 0) { vxSum += vxIn[idxL] * u_velocityDiffusion; vySum += vyIn[idxL] * u_velocityDiffusion; vCount += u_velocityDiffusion; }
-        if (m[idxR] == 0) { vxSum += vxIn[idxR] * u_velocityDiffusion; vySum += vyIn[idxR] * u_velocityDiffusion; vCount += u_velocityDiffusion; }
-        if (y > 0u) { int idxD = int(y-1u)*u_worldWidth+int(x); if (m[idxD]==0) { vxSum += vxIn[idxD]*u_velocityDiffusion; vySum += vyIn[idxD]*u_velocityDiffusion; vCount += u_velocityDiffusion; } }
-        if (y < uint(u_worldHeight-1)) { int idxU = int(y+1u)*u_worldWidth+int(x); if (m[idxU]==0) { vxSum += vxIn[idxU]*u_velocityDiffusion; vySum += vyIn[idxU]*u_velocityDiffusion; vCount += u_velocityDiffusion; } }
+        float vxSum = vxIn[idx];
+        float vySum = vyIn[idx];
+        float vCount = 1.0;
+        if (m[idxL] == 0) {
+            vxSum += vxIn[idxL] * u_velocityDiffusion;
+            vySum += vyIn[idxL] * u_velocityDiffusion;
+            vCount += u_velocityDiffusion;
+        }
+        if (m[idxR] == 0) {
+            vxSum += vxIn[idxR] * u_velocityDiffusion;
+            vySum += vyIn[idxR] * u_velocityDiffusion;
+            vCount += u_velocityDiffusion;
+        }
+        if (y > 0u) {
+            int idxD = int(y-1u)*u_worldWidth+int(x);
+            if (m[idxD]==0) {
+                vxSum += vxIn[idxD]*u_velocityDiffusion;
+                vySum += vyIn[idxD]*u_velocityDiffusion;
+                vCount += u_velocityDiffusion;
+            }
+        }
+        if (y < uint(u_worldHeight-1)) {
+            int idxU = int(y+1u)*u_worldWidth+int(x);
+            if (m[idxU]==0) {
+                vxSum += vxIn[idxU]*u_velocityDiffusion;
+                vySum += vyIn[idxU]*u_velocityDiffusion;
+                vCount += u_velocityDiffusion;
+            }
+        }
         float invVCount = 1.0 / vCount;
         nvx = (vxSum * invVCount) * u_damping;
         nvy = ((vySum * invVCount) + newT * u_buoyancyK) * u_damping;
     }
-    if (u_gravityStrength != 0.0) nvy += u_gravityStrength;
-    if (y > 0u && s[(int(y)-1)*u_worldWidth+int(x)] != 0 && nvy < 0.0) {
-        float fallSpeed = abs(nvy); nvy = 0.0;
-        float splashBoost = fallSpeed * 1.8;
-        if (abs(nvx) >= u_velocityCutoff) nvx += (nvx > 0.0 ? splashBoost : -splashBoost);
+    if (u_gravityStrength != 0.0) {
+        nvy += u_gravityStrength;
     }
-    vxOut[idx] = nvx; vyOut[idx] = nvy;
+    if (y > 0u && s[(int(y)-1)*u_worldWidth+int(x)] != 0 && nvy < 0.0) {
+        float fallSpeed = abs(nvy);
+        nvy = 0.0;
+        float splashBoost = fallSpeed * 1.8;
+        if (abs(nvx) >= u_velocityCutoff) {
+            nvx += (nvx > 0.0 ? splashBoost : -splashBoost);
+        }
+    const float MAX_V = 40.0;
+    nvx = clamp(nvx, -MAX_V, MAX_V);
+    nvy = clamp(nvy, -MAX_V, MAX_V);
+    vxOut[idx] = nvx;
+    vyOut[idx] = nvy;
 }

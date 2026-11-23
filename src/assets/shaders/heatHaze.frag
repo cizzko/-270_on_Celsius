@@ -9,6 +9,24 @@ uniform float u_visCut;
 uniform float u_zoom;
 uniform float u_flat;
 uniform float u_maskOverlay;
+uniform float u_useGpuHaze;
+uniform int   u_hazeMode;
+uniform int   u_ageMax;
+uniform float u_sigmaLow;
+uniform float u_sigmaHigh;
+uniform float u_deltaLow;
+uniform float u_deltaHigh;
+uniform float u_holdMin;
+uniform float u_prevOffset;
+uniform float u_prevScale;
+uniform float u_effectScale;
+uniform int   u_worldWidth;
+uniform int   u_worldHeight;
+
+layout(std430, binding = 0) readonly buffer Solid { int s[]; };
+layout(std430, binding = 2) readonly buffer TIn { float tIn[]; };
+layout(std430, binding = 11) readonly buffer Haze { uint haze[]; };
+layout(std430, binding = 21) readonly buffer HazeHold { uint hazeHold[]; };
 
 in vec2 v_uv;
 in vec2 v_world;
@@ -52,21 +70,68 @@ vec2 flow(vec2 q) {
 }
 
 void main() {
-    if (u_flat > 0.5) {
-        fragColor = texture(u_scene, v_uv);
-        return;
-    }
+    float intensity = 0.0;
+    vec2 worldPos;
 
-    float intensity = v_intensity;
+    if (u_useGpuHaze > 0.5) {
+        worldPos = v_world;
+        int bx = int(floor(worldPos.x));
+        int by = int(floor(worldPos.y));
+        if (by >= 0 && by < u_worldHeight) {
+            int wx = int(mod(mod(float(bx), float(u_worldWidth)) + float(u_worldWidth), float(u_worldWidth)));
+            int idx = by * u_worldWidth + wx;
+            if (s[idx] == 0) {
+                float cellTemp = tIn[idx];
+                const float HEMPM_FLOOR_TEMP = 600.0;
+                const float HEMPM_TEMP_RAMP = 600.0;
+                float byTemp = cellTemp <= HEMPM_FLOOR_TEMP ? 0.0 : min((cellTemp - HEMPM_FLOOR_TEMP) / HEMPM_TEMP_RAMP, 1.0);
+                float byActivity;
+                if (u_hazeMode == 2) {
+                    int pairsX = (u_worldWidth + 1) / 2;
+                    uint pack = haze[by * pairsX + (wx >> 1)];
+                    uint word = (wx & 1) == 0 ? (pack & 0xFFFFu) : (pack >> 16);
+                    if (word == 0u) {
+                        byActivity = 0.0;
+                    } else {
+                        float prevT = float(word & 0xFFFu) / u_prevScale - u_prevOffset;
+                        float delta = abs(cellTemp - prevT);
+                        byActivity = delta <= u_deltaLow ? 0.0 : min((delta - u_deltaLow) / (u_deltaHigh - u_deltaLow), 1.0);
+                        uint age = (word >> 12) & 0xFu;
+                        if (age > 0u && age < uint(u_ageMax)) {
+                            byActivity = max(byActivity, u_holdMin);
+                        }
+                    }
+                } else {
+                    uint hazeBits = haze[idx];
+                    float sigma = hazeBits == 0u ? 0.0 : sqrt(max(unpackHalf2x16(hazeBits).y, 0.0));
+                    sigma = max(sigma, unpackHalf2x16(hazeHold[idx]).y);
+                    byActivity = sigma <= u_sigmaLow ? 0.0 : min((sigma - u_sigmaLow) / (u_sigmaHigh - u_sigmaLow), 1.0);
+                }
+                intensity = max(byActivity, byTemp);
+            }
+        }
+        if (intensity <= u_visCut) {
+            fragColor = texture(u_scene, v_uv);
+            return;
+        }
+    } else {
+        if (u_flat > 0.5) {
+            fragColor = texture(u_scene, v_uv);
+            return;
+        }
 
-    if (u_maskOverlay > 0.5) {
-        float overlayIntensity = v_intensity;
-        fragColor = vec4(vec3(overlayIntensity), overlayIntensity);
-        return;
+        intensity = v_intensity;
+
+        if (u_maskOverlay > 0.5) {
+            float overlayIntensity = v_intensity;
+            fragColor = vec4(vec3(overlayIntensity), overlayIntensity);
+            return;
+        }
+        worldPos = v_world;
     }
 
     float freq = 4.32;
-    float ampWorld = 0.07;
+    float ampWorld = 0.07 * u_effectScale;
 
     intensity = smoothstep(u_visCut, u_visCut * 2.0, intensity);
 

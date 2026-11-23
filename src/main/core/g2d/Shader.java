@@ -6,7 +6,10 @@ import core.util.Disposable;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.nio.IntBuffer;
 import java.util.Map;
+
+import org.lwjgl.system.MemoryStack;
 
 import static core.g2d.OpenGL.CAN_USE_EXPLICIT_UNIFORM_LOCATIONS;
 import static org.lwjgl.opengl.GL11C.glFlush;
@@ -52,7 +55,6 @@ public final class Shader implements Disposable {
         this.relocationTable = CAN_USE_EXPLICIT_UNIFORM_LOCATIONS
                 ? null
                 : UniformRelocations.computeTable(this);
-
 
         int size = 0;
         for (var value : uniforms.values()) {
@@ -147,16 +149,6 @@ public final class Shader implements Disposable {
         return id;
     }
 
-    /**
-     * Loads a compute shader from raw GLSL source. Uses the render-tests program
-     * allocation pattern (int glHandle + cast to byte for id) and fills Uniform
-     * locations via glGetUniformLocation + MathUtil.toShortExact, matching the
-     * style introduced for vertex/fragment shaders in cizzko/render-tests.
-     *
-     * <p>Compute shader uniforms are auto-discovered from GL_ACTIVE_UNIFORMS and
-     * registered as FLOAT (no meta.json is consulted — the render-tests preprocessor
-     * only handles vert/frag pipelines).
-     */
     public static Shader loadCompute(String name, String computeSource) {
         int computeShader = compileShader(GL_COMPUTE_SHADER, computeSource);
 
@@ -173,12 +165,34 @@ public final class Shader implements Disposable {
 
         Map<String, Uniform> uniformMap = new java.util.HashMap<>();
         int uniformCount = glGetProgrami(program, GL_ACTIVE_UNIFORMS);
-        for (int i = 0; i < uniformCount; i++) {
-            String uname = glGetActiveUniformName(program, i);
-            Uniform u = new Uniform(Uniform.Type.FLOAT);
-            int location = glGetUniformLocation(program, uname);
-            u.location = MathUtil.toShortExact(location);
-            uniformMap.put(uname, u);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer sizeBuf = stack.mallocInt(1);
+            IntBuffer typeBuf = stack.mallocInt(1);
+            for (int i = 0; i < uniformCount; i++) {
+                String uname = glGetActiveUniformName(program, i);
+                sizeBuf.clear();
+                typeBuf.clear();
+                glGetActiveUniform(program, i, sizeBuf, typeBuf);
+                int glType = typeBuf.get(0);
+                Uniform.Type type = switch (glType) {
+                    case GL_FLOAT -> Uniform.Type.FLOAT;
+                    case GL_INT, GL_BOOL, GL_UNSIGNED_INT -> Uniform.Type.INT;
+                    case GL_FLOAT_VEC2 -> Uniform.Type.VEC2F;
+                    case GL_FLOAT_MAT3 -> Uniform.Type.MATRIX3F;
+                    case GL_SAMPLER_2D -> Uniform.Type.TEXTURE2D;
+                    default -> {
+                        log.warn("Compute shader '{}': unknown GL uniform type 0x{} for '{}', assuming FLOAT",
+                        name, Integer.toHexString(glType), uname);
+
+                        yield Uniform.Type.FLOAT;
+                    }
+                };
+                Uniform u = new Uniform(type);
+                int location = glGetUniformLocation(program, uname);
+
+                u.location = MathUtil.toShortExact(location);
+                uniformMap.put(uname, u);
+            }
         }
 
         Shader shader = new Shader(program, (byte) program, name, null, uniformMap);
