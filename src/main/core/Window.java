@@ -298,6 +298,7 @@ public final class Window extends Application {
             @Override
             public void invoke(long window, boolean focused) {
                 windowFocused = focused;
+                renderThread.setActive(focused);
                 input.onFocus(focused);
             }
         }));

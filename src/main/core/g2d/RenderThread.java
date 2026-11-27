@@ -63,7 +63,8 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
         tasks.drain(Runnable::run);
     }
 
-    private int framerate = -1;
+    private volatile int framerate = -1;
+    private volatile boolean active = true;
     private long prevSwapTime;
     private long frameCounterTime;
     private int fpsMeasurement;
@@ -102,6 +103,9 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
 
     private void nextFrame() {
         int fr = framerate;
+        if (!active && (fr <= 0 || fr > 10)) {
+            fr = 10;
+        }
         if (fr > 0) {
             double frameTime = 1e9 / fr;
             long elapsedTime = System.nanoTime() - prevSwapTime;
@@ -200,6 +204,10 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
 
     public void setFramerate(int framerate) {
         this.framerate = framerate;
+    }
+
+    public void setActive(boolean active) {
+        this.active = active;
     }
 
     public void setVerticalSync(boolean state) {
