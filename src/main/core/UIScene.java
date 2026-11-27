@@ -7,9 +7,14 @@ import core.graphic.Camera;
 import core.input.InputListener;
 import core.ui.LayoutElement;
 import core.ui.LayoutGroup;
+import core.ui.menu.MainMenu;
+import core.ui.widget.Dialog;
+import core.ui.widget.DropDownMenu;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.List;
 
 import static core.Global.input;
 
@@ -73,6 +78,31 @@ public final class UIScene implements InputListener {
         } else {
             add(element);
         }
+    }
+
+    public @Nullable Dialog closeTopmost() {
+        List<LayoutElement<?>> elements = rootElement.children();
+        int top = -1;
+        for (int i = elements.size() - 1; i >= 0; i--) {
+            if (elements.get(i) instanceof Dialog) {
+                top = i;
+                break;
+            }
+        }
+        if (top == -1) {
+            return null;
+        }
+        Dialog dialog = (Dialog) elements.get(top);
+        for (int i = elements.size() - 1; i > top; i--) {
+            if (elements.get(i) instanceof DropDownMenu menu) {
+                menu.remove();
+            }
+        }
+        if (dialog instanceof MainMenu) {
+            return null;
+        }
+        dialog.hide();
+        return dialog;
     }
 
     public void update(float dt) {

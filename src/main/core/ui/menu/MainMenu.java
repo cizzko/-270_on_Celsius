@@ -32,20 +32,22 @@ public class MainMenu extends Dialog {
             ;
 
             pan.widget.cell(buttonLocalized("New game", Styles.TEXT_BUTTON, () -> {
-                open(UIMenus.createPlanet());
+                UIMenus.createPlanet().show(this);
+                hide();
             }), cell -> {
                 cell.padLeft(padding);
             });
             pan.widget.cell(buttonLocalized("Load save", Styles.TEXT_BUTTON, () -> {
+                UIMenus.loadSave().show(this);
                 hide();
-                UIMenus.loadSave().show();
             }));
 
             pan.widget.cell(buttonLocalized("Settings", Styles.TEXT_BUTTON, () -> {
-                UIMenus.settings().show();
                 if (gameState == GameState.PLAYING) {
+                    UIMenus.settings().show(UIMenus.pause());
                     UIMenus.pause().hide();
                 } else {
+                    UIMenus.settings().show(this);
                     hide();
                 }
             }), cell -> {

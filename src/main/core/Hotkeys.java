@@ -3,6 +3,7 @@ package core;
 import org.lwjgl.glfw.GLFW;
 
 import core.ui.menu.Pause;
+import core.ui.widget.Dialog;
 import core.util.Commandline;
 import core.util.Config;
 import core.util.Debug;
@@ -46,6 +47,13 @@ public final class Hotkeys {
         if (Global.input.justPressed(GLFW.GLFW_KEY_ESCAPE)) {
             if (Commandline.isConsoleOpen()) {
                 Commandline.toggle();
+                return;
+            }
+            Dialog closed = uiScene.closeTopmost();
+            if (closed != null) {
+                if (closed == pauseMenu) {
+                    scene.setPaused(false);
+                }
                 return;
             }
             boolean toggle = pauseMenu.toggle();

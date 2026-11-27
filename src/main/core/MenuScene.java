@@ -42,7 +42,11 @@ public final class MenuScene extends GameScene {
     @Override
     protected void inputUpdate() {
         Debug.menuHotKeys();
+        boolean consoleOpen = Commandline.isConsoleOpen();
         Commandline.inputUpdate();
+        if (!consoleOpen && input.justPressed(GLFW_KEY_ESCAPE)) {
+            uiScene.closeTopmost();
+        }
         Hotkeys.inputUpdate();
     }
 
