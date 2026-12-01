@@ -10,7 +10,6 @@ import core.content.entity.comp.PhysicalBody;
 import core.content.entity.LivingEntity;
 import core.g2d.Fill;
 import core.g2d.Lines;
-import core.g2d.Render;
 import core.g2d.StackfulRender;
 import core.graphic.Color;
 import core.graphic.ShadowMap;
@@ -185,9 +184,6 @@ public final class ItemEntity implements LivingEntity {
         return amplitude * 0.5f * (1f - (float) Math.cos(2f * Math.PI * frequency * tSeconds));
     }
 
-    private static final int LINK_BEND_SEGMENTS = 24;
-    private static final float[] LINK_BEND_POINTS = new float[(LINK_BEND_SEGMENTS + 1) * 2], LINK_BEND_NORMALS = new float[LINK_BEND_SEGMENTS * 2];
-
     private static float smoothstep01(float x) {
         float t = Math.min(1f, Math.max(0f, x));
         return t * t * (3f - 2f * t);
@@ -215,13 +211,12 @@ public final class ItemEntity implements LivingEntity {
         return Inventory.isDragged(this) && Inventory.isDraggingOutside();
     }
 
-    private static Vector2d linkStart(PlayerEntity pl) {
+    public static Vector2d linkStart(PlayerEntity pl) {
         pl.hitboxTo(TmpShapes.aabb1);
         return TmpShapes.v1d.set(TmpShapes.aabb1.centerX() - toWorld(15f),
                 TmpShapes.aabb1.centerY() - toWorld(7f));
     }
 
-    //todo почитабельнее
     private void drawPlayerLink(float itemX, float itemY, float halfSize) {
         if (player == null) {
             return;
@@ -235,71 +230,20 @@ public final class ItemEntity implements LivingEntity {
         }
 
         float distPx = toPixels((float) Math.hypot(itemX - x0, itemY - y0));
-        int segs = (int) Math.min(LINK_BEND_SEGMENTS, Math.max(1f, distPx / 14f));
+        int segs = (int) Math.min(Lines.BEAM_MAX_SEGMENTS, Math.max(1f, distPx / 14f));
         bendPhase += Time.delta * (0.4f / Time.ONE_SECOND) * (1f + smoothstep01(distPx / 150f) * 2f);
         if (bendPhase >= (float) (Math.PI * 2)) {
             bendPhase -= (float) (Math.PI * 2);
         }
         float seed = id() * 0.61803399f;
         float dirX = (TmpShapes.v1f.x - x0) / end;
-        float dirY = (TmpShapes.v1f.y - y0) / end;
         float arcW = smoothstep01((distPx - 25f) / (150f - 25f)) * smoothstep01(Math.abs(dirX));
         float arcAmp = Math.min(end * 0.07f, toWorld(14f)) * arcW;
         float noiseAmp = toWorld(1.5f) * (1f - 0.9f * arcW);
 
-        for (int i = 0; i <= segs; i++) {
-            float t = (float) i / segs;
-            float hump = 4f * t * (1f - t);
-            float offNoise = hump * noiseAmp * ((float) Math.sin(1.6f * t * (float) (Math.PI * 2) + seed + bendPhase) + 0.4f * (float) Math.sin(3.1f * t * (float) (Math.PI * 2) + seed * 1.7f + bendPhase));
-
-            LINK_BEND_POINTS[i * 2] = x0 + dirX * end * t - dirY * offNoise;
-            LINK_BEND_POINTS[i * 2 + 1] = y0 + dirY * end * t + dirX * offNoise - hump * arcAmp;
-        }
-
-        for (int i = 0; i < segs; i++) {
-            float sx = LINK_BEND_POINTS[(i + 1) * 2] - LINK_BEND_POINTS[i * 2];
-            float sy = LINK_BEND_POINTS[(i + 1) * 2 + 1] - LINK_BEND_POINTS[i * 2 + 1];
-            float segLen = (float) Math.hypot(sx, sy);
-
-            if (segLen < 1e-6f) {
-                LINK_BEND_NORMALS[i * 2] = 0f;
-                LINK_BEND_NORMALS[i * 2 + 1] = 0f;
-                continue;
-            }
-            LINK_BEND_NORMALS[i * 2] = -sy / segLen;
-            LINK_BEND_NORMALS[i * 2 + 1] = sx / segLen;
-        }
-
-        StackfulRender.pushState(() -> {
-            StackfulRender.z(Render.LAYER_SCENERY);
-            StackfulRender.blending(Render.BLENDING_ADD);
-
-            float glowHalf = toWorld(30f) * 0.5f;
-            for (int i = 0; i < segs; i += 2) {
-                int j = Math.min(i + 2, segs);
-                int endNormal = Math.min(j, segs - 1);
-
-                Lines.glowLine(LINK_BEND_POINTS[i * 2], LINK_BEND_POINTS[i * 2 + 1],
-                        LINK_BEND_NORMALS[i * 2] * glowHalf, LINK_BEND_NORMALS[i * 2 + 1] * glowHalf,
-                        LINK_BEND_POINTS[j * 2], LINK_BEND_POINTS[j * 2 + 1],
-                        LINK_BEND_NORMALS[endNormal * 2] * glowHalf, LINK_BEND_NORMALS[endNormal * 2 + 1] * glowHalf,
-                        Color.rgba8888(255, 255, 255, (int) (0.04f * 255f)),
-                        (float) i / segs, (float) j / segs);
-            }
-            StackfulRender.blending(Render.BLENDING_PREMUL);
-
-            float coreHalf = toWorld(5f) * 0.5f;
-            for (int i = 0; i < segs; i++) {
-                int endNormal = Math.min(i + 1, segs - 1);
-
-                Lines.softLine(LINK_BEND_POINTS[i * 2], LINK_BEND_POINTS[i * 2 + 1],
-                        LINK_BEND_NORMALS[i * 2] * coreHalf, LINK_BEND_NORMALS[i * 2 + 1] * coreHalf,
-                        LINK_BEND_POINTS[(i + 1) * 2], LINK_BEND_POINTS[(i + 1) * 2 + 1],
-                        LINK_BEND_NORMALS[endNormal * 2] * coreHalf, LINK_BEND_NORMALS[endNormal * 2 + 1] * coreHalf,
-                        Color.rgba8888(255, 255, 255, (int) (0.12f * 255f)),
-                        (float) i / segs, (float) (i + 1) / segs);
-            }
-        });
+        Lines.drawBeam(x0, y0, TmpShapes.v1f.x, TmpShapes.v1f.y,
+                toWorld(30f) * 0.5f, toWorld(5f) * 0.5f,
+                arcAmp, noiseAmp, segs, seed, bendPhase, 1f);
     }
 
     public double drawX() { return Physics.applyAlpha(lastX, x); }
@@ -322,18 +266,7 @@ public final class ItemEntity implements LivingEntity {
         if (end <= 0.01f) {
             return;
         }
-
-        float dx = TmpShapes.v1f.x - x0;
-        float dy = TmpShapes.v1f.y - y0;
-        int steps = Math.max(1, (int) Math.ceil(end / 0.3f));
-        for (int i = 0; i <= steps; i++) {
-            float t = (float) i / steps;
-            float power = 0.187f * Lines.linkLightProfile(t);
-
-            if (power > 0f) {
-                out.add(x0 + dx * t, y0 + dy * t, power);
-            }
-        }
+        ShadowMap.splatBeam(out, x0, y0, TmpShapes.v1f.x, TmpShapes.v1f.y, 0.187f);
     }
 
     public void draw(float dx) {

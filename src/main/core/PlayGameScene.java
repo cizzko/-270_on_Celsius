@@ -95,7 +95,9 @@ public final class PlayGameScene extends GameScene {
         Hotkeys.updateHotkeys(this);
         WorkbenchLogic.updateInput();
         Commandline.inputUpdate();
-        updateInventoryInteraction();
+        if (!paused && !autosave.running()) {
+            updateInventoryInteraction();
+        }
         Inventory.update();
     }
 
@@ -115,6 +117,9 @@ public final class PlayGameScene extends GameScene {
         player.updateCamera();
         sun.update();
         Background.update();
+        if (!paused) {
+            WorkbenchLogic.nearbyWorkbench.clear();
+        }
         world.update();
         Inventory.updateBlocksPreview();
     }
@@ -146,10 +151,10 @@ public final class PlayGameScene extends GameScene {
 
         autosave.draw();
 
+        WorkbenchLogic.draw();
         GuiDrawing.drawBlocksGui();
 
         uiScene.draw();
-        WorkbenchLogic.draw();
         Inventory.draw();
         drawCurrentHP();
         Debug.drawTextValues();
@@ -164,6 +169,9 @@ public final class PlayGameScene extends GameScene {
     @Override
     public void onUnloaded() {
         super.onUnloaded();
+        thawAll();
+        Inventory.setOpen(false);
+        WorkbenchLogic.resetState();
         uiScene.remove(hudGroup);
         player = null;
         world = null;

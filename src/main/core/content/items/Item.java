@@ -72,8 +72,8 @@ public sealed class Item implements ContentType, Loadable
         return Global.lang.get("items." + key + ".name");
     }
 
-    public String getDescription() {
-        return Global.lang.get("items." + key + ".description");
+    public @Nullable String getDescription() {
+        return Global.lang.getOrNull("items." + key + ".description");
     }
 
     public float uiScale() {

@@ -2,6 +2,7 @@ package core;
 
 import org.lwjgl.glfw.GLFW;
 
+import core.World.Creatures.Player.WorkbenchMenu.WorkbenchLogic;
 import core.ui.menu.Pause;
 import core.ui.widget.Dialog;
 import core.util.Commandline;
@@ -54,6 +55,10 @@ public final class Hotkeys {
                 if (closed == pauseMenu) {
                     scene.setPaused(false);
                 }
+                return;
+            }
+            if (WorkbenchLogic.isOpen()) {
+                WorkbenchLogic.closeBuildMenu();
                 return;
             }
             boolean toggle = pauseMenu.toggle();

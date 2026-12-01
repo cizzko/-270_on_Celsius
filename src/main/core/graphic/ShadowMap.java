@@ -3,6 +3,7 @@ package core.graphic;
 import core.GameState;
 import core.Global;
 import core.World.Weather.Sun;
+import core.g2d.Lines;
 import core.math.Point2i;
 import core.math.TmpShapes;
 import core.util.Debug;
@@ -199,6 +200,7 @@ public final class ShadowMap {
         }
     }
 
+    //todo вылет когда касаешься нижней границы карты
     public static Color getEntityColorTo(double x, double y, float width, float height, Color out) {
         double cx = x + width / 2.0;
 
@@ -459,6 +461,23 @@ public final class ShadowMap {
 
     public static void setDynamicLightProvider(DynamicLightProvider provider) {
         dynamicProvider = provider;
+    }
+
+    public static void splatBeam(Emitter out, float x0, float y0, float x1, float y1, float intensity) {
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float len = (float) Math.hypot(dx, dy);
+        if (len <= 0.01f) {
+            return;
+        }
+        int steps = Math.max(1, (int) Math.ceil(len / 0.3f));
+        for (int i = 0; i <= steps; i++) {
+            float t = (float) i / steps;
+            float power = intensity * Lines.linkLightProfile(t);
+            if (power > 0f) {
+                out.add(x0 + dx * t, y0 + dy * t, power);
+            }
+        }
     }
 
     private static void buildDynamic() {

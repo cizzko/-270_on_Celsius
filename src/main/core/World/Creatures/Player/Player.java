@@ -2,6 +2,7 @@ package core.World.Creatures.Player;
 
 import core.util.Config;
 import core.World.Creatures.Player.Inventory.Inventory;
+import core.World.Creatures.Player.WorkbenchMenu.WorkbenchLogic;
 import core.World.WorldUtils;
 import core.content.ItemStack;
 import core.content.blocks.Block;
@@ -34,7 +35,7 @@ public class Player {
         if (player.isDead()) {
             return;
         }
-        if (player.hasDraggingItem()) {
+        if (player.hasDraggingItem() || WorkbenchLogic.isMouseOverMenu()) {
             return;
         }
 
@@ -90,7 +91,7 @@ public class Player {
         if (player.isDead()) {
             return;
         }
-        if (player.hasDraggingItem()) {
+        if (player.hasDraggingItem() || WorkbenchLogic.isMouseOverMenu()) {
             return;
         }
 

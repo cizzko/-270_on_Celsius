@@ -9,13 +9,18 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Queue;
+import java.util.Random;
 import java.util.Set;
+
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
 import org.jetbrains.annotations.Nullable;
 
 import core.Global;
 import core.Time;
 import core.World.Creatures.Physics;
+import core.World.Creatures.Player.WorkbenchMenu.CraftNeeds;
+import core.World.Creatures.Player.WorkbenchMenu.WorkbenchLogic;
 import core.World.WorldUtils;
 import core.WorldPart;
 import core.content.ItemStack;
@@ -51,6 +56,9 @@ public class Inventory {
 
     private static final int VISIBLE_COLUMNS = 6;
     private static final int VISIBLE_ROWS = 5;
+    private static final int COMPACT_COLUMNS = 2;
+    private static final int COMPACT_ROWS = 4;
+    private static final int COMPACT_CAPACITY = COMPACT_COLUMNS * COMPACT_ROWS;
     private static final int START_Y_OFFSET = 4;
     private static final int HORIZONTAL_OFFSET = 1;
     private static final int SEARCH_RADIUS = 20;
@@ -77,11 +85,12 @@ public class Inventory {
     private static final ArrayList<Integer> display = new ArrayList<>();
     private static final ArrayList<Point2i> targets = new ArrayList<>();
 
-    private static final Map<String, Integer> pinned = new HashMap<>();
+    private static final Map<String, Integer> pinned = new LinkedHashMap<>();
     private static final Map<Integer, Integer> candidateByItem = new HashMap<>();
     private static final Map<String, Point2i> relCell = new HashMap<>();
     private static int lastScroll = 0;
     private static long lastSig = 0;
+    private static long lastStackSig = 0;
 
     private static final int[][] DIRS = {{0, 1}, {0, -1}, {1, 0}, {-1, 0}};
 
@@ -93,7 +102,7 @@ public class Inventory {
     private static final Point2i dragFrom = new Point2i();
 
     static {
-        ShadowMap.setDynamicLightProvider(out -> splatLinkLight(out));
+        ShadowMap.setDynamicLightProvider(Inventory::splatLinkLight);
     }
 
     public static void update() {
@@ -106,6 +115,7 @@ public class Inventory {
                 open();
             } else {
                 close();
+                WorkbenchLogic.closeBuildMenu();
             }
         }
 
@@ -114,7 +124,7 @@ public class Inventory {
         }
 
         float scrollDelta = input.scrollDelta();
-        if (scrollDelta != 0 && !allItems.isEmpty()) {
+        if (scrollDelta != 0 && !allItems.isEmpty() && !WorkbenchLogic.isOpen()) {
             scrollOffset = (scrollOffset + (scrollDelta > 0 ? 1 : -1) + allItems.size()) % allItems.size();
             onScroll();
         } else {
@@ -124,7 +134,7 @@ public class Inventory {
         updateActive();
         updateSelection();
 
-        if (input.justClicked(GLFW_MOUSE_BUTTON_LEFT)) {
+        if (input.justClicked(GLFW_MOUSE_BUTTON_LEFT) && !WorkbenchLogic.isMouseOverMenu()) {
             int i = entityAtMouse();
             if (i >= 0) {
                 startDrag(i);
@@ -136,7 +146,7 @@ public class Inventory {
         if (input.releasedButton(GLFW_MOUSE_BUTTON_LEFT) && dragIdx >= 0) {
             endDrag();
         }
-        if (input.justClicked(GLFW_MOUSE_BUTTON_RIGHT)) {
+        if (input.justClicked(GLFW_MOUSE_BUTTON_RIGHT) && !WorkbenchLogic.isMouseOverMenu()) {
             togglePin();
         }
     }
@@ -154,6 +164,9 @@ public class Inventory {
         rebuildVisible();
     }
 
+    //todo
+    //T O D O
+    //TODO
     private static void fillTest() {
         if (testFilled) {
             return;
@@ -175,11 +188,21 @@ public class Inventory {
         allItems.clear();
         allSlots.clear();
         candidates.clear();
+        display.clear();
+        targets.clear();
         lastSig = 0;
+        lastStackSig = 0;
         candidateByItem.clear();
         relCell.clear();
         lastScroll = 0;
         resetDrag();
+    }
+
+    public static void onWorkbenchChanged() {
+        if (!inventoryOpen) {
+            return;
+        }
+        rebuild();
     }
 
     public static void setOpen(boolean open) {
@@ -340,8 +363,10 @@ public class Inventory {
 
     private static void reconcile() {
         int playerStackCount = countStacks();
+        boolean compact = WorkbenchLogic.isOpen();
+        long stackSig = compact ? stackSignature() : 0L;
 
-        if (playerStackCount != allItems.size()) {
+        if (playerStackCount != allItems.size() || (compact && stackSig != lastStackSig)) {
             buildItems();
             calcCandidates();
             computeDisplay();
@@ -351,9 +376,6 @@ public class Inventory {
 
         calcCandidates();
         computeDisplay();
-        if (display.isEmpty()) {
-            return;
-        }
 
         Set<Integer> newVisible = new HashSet<>(display);
 
@@ -370,9 +392,7 @@ public class Inventory {
 
         for (int i = 0; i < display.size(); i++) {
             int itemIdx = display.get(i);
-            boolean exists = activeEntities.stream()
-                    .anyMatch(a -> a.itemIndex == itemIdx && !a.leaving);
-            if (!exists) {
+            if (!isItemActive(itemIdx)) {
                 addActive(createPreview(allItems.get(itemIdx), targets.get(i)),
                         itemIdx, targets.get(i), false, true);
             }
@@ -410,16 +430,23 @@ public class Inventory {
 
         Map<String, Integer> itemIdxByKey = new LinkedHashMap<>();
         for (int i = 0; i < allItems.size(); i++) {
-            itemIdxByKey.putIfAbsent(allItems.get(i).item().key, i);
+            if (allItems.get(i).count() > 0) {
+                itemIdxByKey.putIfAbsent(allItems.get(i).item().key, i);
+            }
         }
 
         for (Map.Entry<String, Integer> e : pinned.entrySet()) {
+            if (usedCandidates.size() >= candidates.size()) {
+                break;
+            }
             Integer itemIdx = itemIdxByKey.get(e.getKey());
             if (itemIdx == null) {
                 continue;
             }
             int anchor = e.getValue();
-            if (anchor < 0 || anchor >= candidates.size() || usedCandidates.contains(anchor)) {
+            if (WorkbenchLogic.isOpen() && anchor >= candidates.size()) {
+                anchor = firstFreeCandidate(usedCandidates);
+            } else if (anchor < 0 || anchor >= candidates.size() || usedCandidates.contains(anchor)) {
                 anchor = nearestFree(anchor, usedCandidates);
             }
             candidateByItem.put(itemIdx, anchor);
@@ -432,32 +459,40 @@ public class Inventory {
                 freeCandidates.add(c);
             }
         }
-        boolean relayout = scrollOffset != lastScroll || shapeChanged;
-        int startIdx = ((scrollOffset % totalItems) + totalItems) % totalItems;
-        for (int offset = 0; offset < totalItems && !freeCandidates.isEmpty(); offset++) {
-            int itemIdx = (startIdx + offset) % totalItems;
-            if (candidateByItem.containsKey(itemIdx)) {
-                continue;
-            }
-            int chosen;
-            if (!relayout) {
-                Point2i rel = relCell.get(allItems.get(itemIdx).item().key);
-                if (rel != null) {
-                    int desired = cellIndex(player.blockX() + rel.x, player.blockY() + rel.y);
-                    if (desired >= 0 && freeCandidates.contains(desired)) {
-                        chosen = desired;
+        boolean compact = WorkbenchLogic.isOpen();
+        lastStackSig = compact ? stackSignature() : 0L;
+
+        if (compact) {
+            fillCompactCandidates(freeCandidates, usedCandidates);
+        } else {
+            boolean relayout = scrollOffset != lastScroll || shapeChanged;
+            int startIdx = ((scrollOffset % totalItems) + totalItems) % totalItems;
+
+            for (int offset = 0; offset < totalItems && !freeCandidates.isEmpty(); offset++) {
+                int itemIdx = (startIdx + offset) % totalItems;
+                if (candidateByItem.containsKey(itemIdx)) {
+                    continue;
+                }
+                int chosen;
+                if (!relayout) {
+                    Point2i rel = relCell.get(allItems.get(itemIdx).item().key);
+                    if (rel != null) {
+                        int desired = cellIndex(player.blockX() + rel.x, player.blockY() + rel.y);
+                        if (desired >= 0 && freeCandidates.contains(desired)) {
+                            chosen = desired;
+                        } else {
+                            chosen = nearestFreeTo(player.blockX() + rel.x, player.blockY() + rel.y, freeCandidates);
+                        }
                     } else {
-                        chosen = nearestFreeTo(player.blockX() + rel.x, player.blockY() + rel.y, freeCandidates);
+                        chosen = freeCandidates.getFirst();
                     }
                 } else {
                     chosen = freeCandidates.getFirst();
                 }
-            } else {
-                chosen = freeCandidates.getFirst();
+                candidateByItem.put(itemIdx, chosen);
+                usedCandidates.add(chosen);
+                freeCandidates.remove((Integer) chosen);
             }
-            candidateByItem.put(itemIdx, chosen);
-            usedCandidates.add(chosen);
-            freeCandidates.remove((Integer) chosen);
         }
 
         ArrayList<Integer> sorted = new ArrayList<>(candidateByItem.keySet());
@@ -475,6 +510,112 @@ public class Inventory {
                     new Point2i(target.x - player.blockX(), target.y - player.blockY()));
         }
         lastScroll = scrollOffset;
+    }
+
+    private static void fillCompactCandidates(ArrayList<Integer> freeCandidates, Set<Integer> usedCandidates) {
+        if (freeCandidates.isEmpty()) {
+            return;
+        }
+        Set<String> usedKeys = new HashSet<>();
+        for (int itemIdx : candidateByItem.keySet()) {
+            usedKeys.add(allItems.get(itemIdx).item().key);
+        }
+
+        Set<String> relevantKeys = CraftNeeds.collectRelevantKeys(WorkbenchLogic.getSelectedItem());
+        for (String key : relevantKeys) {
+            if (freeCandidates.isEmpty() || usedKeys.contains(key)) {
+                return;
+            }
+            for (int i = 0; i < allItems.size(); i++) {
+                if (candidateByItem.containsKey(i) || allItems.get(i).count() <= 0) {
+                    continue;
+                }
+                if (allItems.get(i).item().key.equals(key)) {
+                    int chosen = freeCandidates.removeFirst();
+                    candidateByItem.put(i, chosen);
+                    usedCandidates.add(chosen);
+                    usedKeys.add(key);
+                    break;
+                }
+            }
+        }
+
+        ArrayList<Integer> uniqueRest = new ArrayList<>();
+        ArrayList<Integer> dupRest = new ArrayList<>();
+        for (int i = 0; i < allItems.size(); i++) {
+            if (candidateByItem.containsKey(i) || allItems.get(i).count() <= 0) {
+                continue;
+            }
+            String key = allItems.get(i).item().key;
+            if (usedKeys.add(key)) {
+                uniqueRest.add(i);
+            } else {
+                dupRest.add(i);
+            }
+        }
+        uniqueRest.sort(Comparator.comparing(idx -> allItems.get(idx).item().key));
+        dupRest.sort(Comparator.comparing(idx -> allItems.get(idx).item().key));
+
+        Item selected = WorkbenchLogic.getSelectedItem();
+        long selectedHash = selected == null ? 0L : selected.key.hashCode();
+        Random rng = new Random(selectedHash * 31L + compactKeySeed());
+
+        Collections.shuffle(uniqueRest, rng);
+        Collections.shuffle(dupRest, rng);
+
+        for (int idx : uniqueRest) {
+            if (freeCandidates.isEmpty()) {
+                return;
+            }
+            int chosen = freeCandidates.removeFirst();
+            candidateByItem.put(idx, chosen);
+            usedCandidates.add(chosen);
+        }
+        for (int idx : dupRest) {
+            if (freeCandidates.isEmpty()) {
+                return;
+            }
+            int chosen = freeCandidates.removeFirst();
+            candidateByItem.put(idx, chosen);
+            usedCandidates.add(chosen);
+        }
+    }
+
+    private static int firstFreeCandidate(Set<Integer> used) {
+        for (int i = 0; i < candidates.size(); i++) {
+            if (!used.contains(i)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    private static long compactKeySeed() {
+        long sum = 0L;
+        long mix = 0L;
+        for (ItemStack stack : allItems) {
+            if (stack != null && stack.count() > 0) {
+                //чудесатые буквы цифры
+                long h = stack.item().key.hashCode() * 0x9E3779B97F4A7C15L;
+                sum += h;
+                mix ^= Long.rotateLeft(h, 17);
+            }
+        }
+        return sum ^ mix;
+    }
+
+    private static long stackSignature() {
+        long sig = 17L;
+        ObjectArrayList<ObjectArrayList<ItemStack>> items = player.items();
+        for (ObjectArrayList<ItemStack> line : items) {
+            for (ItemStack stack : line) {
+                if (stack != null) {
+                    sig = sig * 31L + stack.item().key.hashCode();
+                    sig = sig * 31L + stack.count();
+                }
+            }
+        }
+        return sig;
     }
 
     private static int nearestFree(int anchor, Set<Integer> used) {
@@ -662,17 +803,20 @@ public class Inventory {
             activeByKey.computeIfAbsent(a.entity.itemStack.item().key, k -> new ArrayDeque<>()).add(i);
         }
 
-        Map<String, Point2i> targetByKey = new HashMap<>();
-        for (int i = 0; i < display.size(); i++) {
-            int itemIdx = display.get(i);
-            targetByKey.put(allItems.get(itemIdx).item().key, targets.get(i));
+        Map<String, Integer> neededByKey = new HashMap<>();
+        for (int itemIdx : display) {
+            neededByKey.merge(allItems.get(itemIdx).item().key, 1, Integer::sum);
         }
 
         for (ActiveEntity a : activeEntities) {
             if (a.leaving) {
                 continue;
             }
-            if (!targetByKey.containsKey(a.entity.itemStack.item().key)) {
+            String key = a.entity.itemStack.item().key;
+            int left = neededByKey.getOrDefault(key, 0);
+            if (left > 0) {
+                neededByKey.put(key, left - 1);
+            } else {
                 a.leaving = true;
                 a.entering = false;
                 a.target = new Point2i(player.blockX(), player.blockY());
@@ -686,6 +830,20 @@ public class Inventory {
             ActiveEntity a = takeActive(activeByKey.get(key));
 
             if (a != null) {
+                ItemStack stack = allItems.get(itemIdx);
+                if (a.entity.itemStack != stack) {
+                    double oldX = a.entity.x();
+                    double oldY = a.entity.y();
+
+                    a.entity.remove();
+                    ItemEntity replacement = WorldUtils.spawnItemEntity(stack, oldX, oldY);
+
+                    replacement.updateLastPosition();
+                    replacement.preview = true;
+                    replacement.setPhase(animationPhase);
+                    a.entity = replacement;
+                    a.spawnTicks = 0;
+                }
                 a.itemIndex = itemIdx;
                 a.target = target;
                 a.entering = false;
@@ -746,7 +904,7 @@ public class Inventory {
     }
 
     public static void updateBlocksPreview() {
-        if (frozen) {
+        if (frozen || WorkbenchLogic.isMouseOverMenu()) {
             return;
         }
         var itemInHand = player.getItemInHand();
@@ -781,7 +939,8 @@ public class Inventory {
             return;
         }
 
-        int centerX = player.blockX() + HORIZONTAL_OFFSET;
+        boolean compact = WorkbenchLogic.isOpen();
+        int centerX = compact ? player.blockX() : player.blockX() + HORIZONTAL_OFFSET;
         int playerBY = player.blockY();
         Set<Point2i> playerOccupied = occupiedBlocks();
 
@@ -827,22 +986,53 @@ public class Inventory {
             candidates.add(p);
         }
 
-        int targetWidth = VISIBLE_COLUMNS;
-        int targetHeight = VISIBLE_ROWS;
-        int startY = playerBY + START_Y_OFFSET;
+        if (compact) {
+            int railMinX = WorkbenchLogic.targetRailMinX();
+            int railMaxX = railMinX + COMPACT_COLUMNS - 1;
+            int railMinY = WorkbenchLogic.targetRailMinY();
+            int railMaxY = railMinY + COMPACT_ROWS - 1;
 
-        candidates.sort((a, b) -> {
-            int penaltyA = Math.max(0, Math.abs(a.x - centerX) - targetWidth / 2) + Math.max(0, (a.y >= startY ? (a.y - startY) : (startY - a.y) * 2) - targetHeight);
-            int penaltyB = Math.max(0, Math.abs(b.x - centerX) - targetWidth / 2) + Math.max(0, (b.y >= startY ? (b.y - startY) : (startY - b.y) * 2) - targetHeight);
+            candidates.removeIf(p -> p.x < railMinX || p.x > railMaxX
+                    || p.y < railMinY || p.y > railMaxY
+                    || WorkbenchLogic.overlapsDefaultMenu(p.x, p.y, ItemEntity.ITEM_DROPPED_SIZE));
 
-            if (penaltyA != penaltyB) {
-                return Integer.compare(penaltyA, penaltyB);
+            candidates.sort((a, b) -> {
+                int dxA = a.x < railMinX ? railMinX - a.x : (a.x > railMaxX ? a.x - railMaxX : 0);
+                int dyA = a.y < railMinY ? (railMinY - a.y) * 2 : (a.y > railMaxY ? a.y - railMaxY : 0);
+                int dxB = b.x < railMinX ? railMinX - b.x : (b.x > railMaxX ? b.x - railMaxX : 0);
+                int dyB = b.y < railMinY ? (railMinY - b.y) * 2 : (b.y > railMaxY ? b.y - railMaxY : 0);
+
+                int penaltyA = dxA + dyA;
+                int penaltyB = dxB + dyB;
+                if (penaltyA != penaltyB) {
+                    return Integer.compare(penaltyA, penaltyB);
+                }
+                if (a.y != b.y) {
+                    return Integer.compare(a.y, b.y);
+                }
+                return Integer.compare(a.x, b.x);
+            });
+            if (candidates.size() > COMPACT_CAPACITY) {
+                candidates.subList(COMPACT_CAPACITY, candidates.size()).clear();
             }
-            if (a.y != b.y) {
-                return Integer.compare(a.y, b.y);
-            }
-            return Integer.compare(a.x, b.x);
-        });
+        } else {
+            int targetWidth = VISIBLE_COLUMNS;
+            int targetHeight = VISIBLE_ROWS;
+            int startY = playerBY + START_Y_OFFSET;
+
+            candidates.sort((a, b) -> {
+                int penaltyA = Math.max(0, Math.abs(a.x - centerX) - targetWidth / 2) + Math.max(0, (a.y >= startY ? (a.y - startY) : (startY - a.y) * 2) - targetHeight);
+                int penaltyB = Math.max(0, Math.abs(b.x - centerX) - targetWidth / 2) + Math.max(0, (b.y >= startY ? (b.y - startY) : (startY - b.y) * 2) - targetHeight);
+
+                if (penaltyA != penaltyB) {
+                    return Integer.compare(penaltyA, penaltyB);
+                }
+                if (a.y != b.y) {
+                    return Integer.compare(a.y, b.y);
+                }
+                return Integer.compare(a.x, b.x);
+            });
+        }
     }
 
     private static Set<Point2i> occupiedBlocks() {
@@ -961,6 +1151,10 @@ public class Inventory {
         if (!dragMoved && dx * dx + dy * dy > DRAG_START_DISTANCE * DRAG_START_DISTANCE) {
             dragMoved = true;
             ActiveEntity a = activeEntities.get(idx);
+            if (a.itemIndex < 0 || a.itemIndex >= allSlots.size()) {
+                resetDrag();
+                return;
+            }
             Point2i slot = allSlots.get(a.itemIndex);
             player.draggingItemIdx.set(slot.x, slot.y);
         }
@@ -985,13 +1179,20 @@ public class Inventory {
         }
 
         int fromItemIdx = activeEntities.get(idx).itemIndex;
+        if (fromItemIdx < 0 || fromItemIdx >= allSlots.size()) {
+            resetDrag();
+            return;
+        }
         if (dropsOnRelease()) {
             drop(fromItemIdx, idx);
         } else {
             Point2i mbp = input.mouseBlockPos();
             int toEntity = entityAtCell(mbp.x, mbp.y);
             if (toEntity >= 0) {
-                swap(fromItemIdx, activeEntities.get(toEntity).itemIndex, toEntity);
+                int toItemIdx = activeEntities.get(toEntity).itemIndex;
+                if (toItemIdx >= 0 && toItemIdx < allSlots.size()) {
+                    swap(fromItemIdx, toItemIdx, toEntity);
+                }
             }
         }
         resetDrag();
@@ -1135,6 +1336,20 @@ public class Inventory {
             }
             a.entity.splatLinkLight(out, pl);
         }
+        WorkbenchLogic.splatLinkLight(out);
+    }
+
+    private static boolean isItemActive(int itemIdx) {
+        for (ActiveEntity a : activeEntities) {
+            if (a.itemIndex == itemIdx && !a.leaving) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean hasCompactVisible() {
+        return inventoryOpen && (!display.isEmpty() || !activeEntities.isEmpty());
     }
 
     public static void draw() { }

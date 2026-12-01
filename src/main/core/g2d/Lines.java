@@ -13,6 +13,10 @@ import core.graphic.Color;
 import static org.lwjgl.opengl.GL46.*;
 
 public final class Lines {
+    public static final int BEAM_MAX_SEGMENTS = 24;
+    private static final float[] BEAM_POINTS = new float[(BEAM_MAX_SEGMENTS + 1) * 2];
+    private static final float[] BEAM_NORMALS = new float[BEAM_MAX_SEGMENTS * 2];
+
     private Lines() {}
 
     private static final int TEX_W = 64;
@@ -24,10 +28,12 @@ public final class Lines {
 
     private static volatile Texture gradient;
     private static volatile Texture glow;
+    private static volatile Texture whiteGradient;
+    private static volatile Texture whiteGlow;
     private static volatile boolean requested;
 
     public static void requestGradient() {
-        if ((gradient != null && glow != null) || requested) {
+        if ((gradient != null && glow != null && whiteGradient != null && whiteGlow != null) || requested) {
             return;
         }
         RenderThread rt = Global.renderThread;
@@ -38,8 +44,10 @@ public final class Lines {
 
         rt.submit(() -> {
             try {
-                gradient = build(16, false);
-                glow = build(16, true);
+                gradient = build(16, false, false);
+                glow = build(16, true, false);
+                whiteGradient = build(16, false, true);
+                whiteGlow = build(16, true, true);
             } catch (Throwable t) {
                 Application.log.error("Lines: failed to create gradient texture", t);
             }
@@ -47,17 +55,22 @@ public final class Lines {
         });
     }
 
-    private static Texture build(int texH, boolean soft) {
+    private static Texture build(int texH, boolean soft, boolean neutralWhite) {
         long size = (long) TEX_W * texH * Integer.BYTES;
         MemorySegment segment = MemorySegment.ofAddress(MemoryUtil.nmemAlignedAllocChecked(Integer.BYTES, size)).reinterpret(size);
 
         for (int y = 0; y < texH; y++) {
             float d = Math.abs(2f * (y + 0.5f) / texH - 1f);
             float across = soft ? gaussian(d) : falloff(d);
-            float mix = soft ? across : 1f - smoothstep(CORE_HUE_TIGHT, 1f, d);
-            int cr = Math.round(EDGE_R + (CORE_R - EDGE_R) * mix);
-            int cg = Math.round(EDGE_G + (CORE_G - EDGE_G) * mix);
-            int cb = Math.round(EDGE_B + (CORE_B - EDGE_B) * mix);
+            int cr = 255;
+            int cg = 255;
+            int cb = 255;
+            if (!neutralWhite) {
+                float mix = soft ? across : 1f - smoothstep(CORE_HUE_TIGHT, 1f, d);
+                cr = Math.round(EDGE_R + (CORE_R - EDGE_R) * mix);
+                cg = Math.round(EDGE_G + (CORE_G - EDGE_G) * mix);
+                cb = Math.round(EDGE_B + (CORE_B - EDGE_B) * mix);
+            }
             for (int x = 0; x < TEX_W; x++) {
                 segment.setAtIndex(ValueLayout.JAVA_INT, (long) y * TEX_W + x,
                         Integer.reverseBytes(Color.rgba8888(cr, cg, cb,
@@ -96,11 +109,7 @@ public final class Lines {
 
     public static void softLine(float x0, float y0, float x1, float y1, float width, int rgba8888,
                                 float uFrom, float uTo) {
-        if (gradient == null) {
-            requestGradient();
-            return;
-        }
-        quadUv(gradient, x0, y0, x1, y1, width, rgba8888, uFrom, uTo);
+        drawTexturedLine(gradient, x0, y0, x1, y1, width, rgba8888, uFrom, uTo);
     }
 
     public static void glowLine(float x0, float y0, float x1, float y1, float width, int rgba8888) {
@@ -109,31 +118,48 @@ public final class Lines {
 
     public static void glowLine(float x0, float y0, float x1, float y1, float width, int rgba8888,
                                 float uFrom, float uTo) {
-        if (glow == null) {
-            requestGradient();
-            return;
-        }
-        quadUv(glow, x0, y0, x1, y1, width, rgba8888, uFrom, uTo);
+        drawTexturedLine(glow, x0, y0, x1, y1, width, rgba8888, uFrom, uTo);
+    }
+
+    public static void beamLine(float x0, float y0, float x1, float y1, float width, int rgba8888,
+                                float uFrom, float uTo) {
+        drawTexturedLine(whiteGradient, x0, y0, x1, y1, width, rgba8888, uFrom, uTo);
+    }
+
+    public static void beamGlow(float x0, float y0, float x1, float y1, float width, int rgba8888,
+                                float uFrom, float uTo) {
+        drawTexturedLine(whiteGlow, x0, y0, x1, y1, width, rgba8888, uFrom, uTo);
     }
 
     public static void softLine(float x0, float y0, float ox0, float oy0,
                                 float x1, float y1, float ox1, float oy1,
                                 int rgba8888, float uFrom, float uTo) {
-        if (gradient == null) {
-            requestGradient();
-            return;
-        }
-        quadEdgeUv(gradient, x0, y0, ox0, oy0, x1, y1, ox1, oy1, rgba8888, uFrom, uTo);
+        drawTexturedEdge(gradient, x0, y0, ox0, oy0, x1, y1, ox1, oy1, rgba8888, uFrom, uTo);
     }
 
     public static void glowLine(float x0, float y0, float ox0, float oy0,
                                 float x1, float y1, float ox1, float oy1,
                                 int rgba8888, float uFrom, float uTo) {
-        if (glow == null) {
+        drawTexturedEdge(glow, x0, y0, ox0, oy0, x1, y1, ox1, oy1, rgba8888, uFrom, uTo);
+    }
+
+    private static void drawTexturedLine(Texture tex, float x0, float y0, float x1, float y1,
+                                         float width, int rgba8888, float uFrom, float uTo) {
+        if (tex == null) {
             requestGradient();
             return;
         }
-        quadEdgeUv(glow, x0, y0, ox0, oy0, x1, y1, ox1, oy1, rgba8888, uFrom, uTo);
+        quadUv(tex, x0, y0, x1, y1, width, rgba8888, uFrom, uTo);
+    }
+
+    private static void drawTexturedEdge(Texture tex, float x0, float y0, float ox0, float oy0,
+                                         float x1, float y1, float ox1, float oy1,
+                                         int rgba8888, float uFrom, float uTo) {
+        if (tex == null) {
+            requestGradient();
+            return;
+        }
+        quadEdgeUv(tex, x0, y0, ox0, oy0, x1, y1, ox1, oy1, rgba8888, uFrom, uTo);
     }
 
     private static void quadUv(Texture tex, float x0, float y0, float x1, float y1, float width,
@@ -149,6 +175,77 @@ public final class Lines {
         float nx = -dy / len * hw;
         float ny = dx / len * hw;
         quadEdgeUv(tex, x0, y0, nx, ny, x1, y1, nx, ny, rgba8888, uFrom, uTo);
+    }
+
+    public static void drawBeam(float x0, float y0, float x1, float y1,
+                                float glowHalf, float coreHalf,
+                                float arcAmp, float noiseAmp,
+                                int segs, float seed, float bendPhase, float alphaScale) {
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float end = (float) Math.hypot(dx, dy);
+        int clampedSegs = Math.clamp(segs, 1, BEAM_MAX_SEGMENTS);
+        if (end <= 0.01f) {
+            return;
+        }
+        float dirX = dx / end;
+        float dirY = dy / end;
+
+        for (int i = 0; i <= clampedSegs; i++) {
+            float t = (float) i / clampedSegs;
+            float hump = 4f * t * (1f - t);
+            float offNoise = hump * noiseAmp * ((float) Math.sin(1.6f * t * (float) (Math.PI * 2) + seed + bendPhase)
+                    + 0.4f * (float) Math.sin(3.1f * t * (float) (Math.PI * 2) + seed * 1.7f + bendPhase));
+
+            BEAM_POINTS[i * 2] = x0 + dirX * end * t - dirY * offNoise;
+            BEAM_POINTS[i * 2 + 1] = y0 + dirY * end * t + dirX * offNoise - hump * arcAmp;
+        }
+
+        for (int i = 0; i < clampedSegs; i++) {
+            float sx = BEAM_POINTS[(i + 1) * 2] - BEAM_POINTS[i * 2];
+            float sy = BEAM_POINTS[(i + 1) * 2 + 1] - BEAM_POINTS[i * 2 + 1];
+            float segLen = (float) Math.hypot(sx, sy);
+
+            if (segLen < 1e-6f) {
+                BEAM_NORMALS[i * 2] = 0f;
+                BEAM_NORMALS[i * 2 + 1] = 0f;
+                continue;
+            }
+            BEAM_NORMALS[i * 2] = -sy / segLen;
+            BEAM_NORMALS[i * 2 + 1] = sx / segLen;
+        }
+
+        int glowColor = Color.rgba8888(255, 255, 255, Math.clamp(Math.round(0.04f * 255f * alphaScale), 0, 255));
+        int coreColor = Color.rgba8888(255, 255, 255, Math.clamp(Math.round(0.12f * 255f * alphaScale), 0, 255));
+
+        try (StackfulRender.StateFrame _ = StackfulRender.pushState()) {
+            StackfulRender.z(Render.LAYER_SCENERY);
+            StackfulRender.blending(Render.BLENDING_ADD);
+
+            for (int i = 0; i < clampedSegs; i += 2) {
+                int j = Math.min(i + 2, clampedSegs);
+                int endNormal = Math.min(j, clampedSegs - 1);
+
+                glowLine(BEAM_POINTS[i * 2], BEAM_POINTS[i * 2 + 1],
+                        BEAM_NORMALS[i * 2] * glowHalf, BEAM_NORMALS[i * 2 + 1] * glowHalf,
+                        BEAM_POINTS[j * 2], BEAM_POINTS[j * 2 + 1],
+                        BEAM_NORMALS[endNormal * 2] * glowHalf, BEAM_NORMALS[endNormal * 2 + 1] * glowHalf,
+                        glowColor,
+                        (float) i / clampedSegs, (float) j / clampedSegs);
+            }
+            StackfulRender.blending(Render.BLENDING_PREMUL);
+
+            for (int i = 0; i < clampedSegs; i++) {
+                int endNormal = Math.min(i + 1, clampedSegs - 1);
+
+                softLine(BEAM_POINTS[i * 2], BEAM_POINTS[i * 2 + 1],
+                        BEAM_NORMALS[i * 2] * coreHalf, BEAM_NORMALS[i * 2 + 1] * coreHalf,
+                        BEAM_POINTS[(i + 1) * 2], BEAM_POINTS[(i + 1) * 2 + 1],
+                        BEAM_NORMALS[endNormal * 2] * coreHalf, BEAM_NORMALS[endNormal * 2 + 1] * coreHalf,
+                        coreColor,
+                        (float) i / clampedSegs, (float) (i + 1) / clampedSegs);
+            }
+        }
     }
 
     private static void quadEdgeUv(Texture tex, float x0, float y0, float ox0, float oy0,

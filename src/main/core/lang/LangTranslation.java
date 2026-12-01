@@ -3,6 +3,7 @@ package core.lang;
 import core.util.Config;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.lang.annotation.ElementType;
@@ -59,17 +60,25 @@ public final class LangTranslation {
     }
 
     private void reloadSource() throws IOException {
+        Path refFile = langsDir().resolve(settings.fileName(settings.reference()));
+        Context ctx = new Context(settings, Config.json, false);
+        Map<String, String> refMap = Files.exists(refFile) ? settings.format().readTable(refFile, ctx) : Map.of();
         if (settings.reference().equals(language)) {
-            source = ReferenceLangSource.INSTANCE;
-        } else {
-            var langFile = langsDir().resolve(settings.fileName(language));
-            var ctx = new Context(settings, Config.json, false);
-            source = new RegularLangSource(settings.format().readTable(langFile, ctx));
+            source = new RegularLangSource(refMap);
+            return;
         }
+        Path langFile = langsDir().resolve(settings.fileName(language));
+        Map<String, String> langMap = Files.exists(langFile) ? settings.format().readTable(langFile, ctx) : Map.of();
+        source = new FallbackLangSource(langMap, refMap);
     }
 
     public String get(@Translation String key) {
-        return source.get(key);
+        String value = source.getOrNull(key);
+        return value != null ? value : key;
+    }
+
+    public @Nullable String getOrNull(@Translation String key) {
+        return source.getOrNull(key);
     }
 
     public Stream<String> supportedLanguages() {
@@ -98,20 +107,19 @@ public final class LangTranslation {
     public @interface Translation { }
 
     sealed interface LangSource {
-        String get(String key);
-    }
-
-    enum ReferenceLangSource implements LangSource {
-        INSTANCE;
-
-        public String get(String key) {
-            return key;
-        }
+        @Nullable String getOrNull(String key);
     }
 
     record RegularLangSource(Map<String, String> trMap) implements LangSource {
-        public String get(String key) {
-            return trMap.getOrDefault(key, key);
+        public @Nullable String getOrNull(String key) {
+            return trMap.get(key);
+        }
+    }
+
+    record FallbackLangSource(Map<String, String> trMap, Map<String, String> refMap) implements LangSource {
+        public @Nullable String getOrNull(String key) {
+            String value = trMap.get(key);
+            return value != null ? value : refMap.get(key);
         }
     }
 }
