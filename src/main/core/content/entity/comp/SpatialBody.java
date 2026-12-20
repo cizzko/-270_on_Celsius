@@ -6,8 +6,8 @@ import core.math.TmpShapes;
 import core.math.Vector2d;
 
 import static core.Global.world;
+import static core.WorldCoordinates.FLOOR_EPS;
 import static core.WorldCoordinates.toBlock;
-import static core.content.entity.comp.DrawComponent.GAP;
 
 public interface SpatialBody {
     double x();
@@ -20,8 +20,8 @@ public interface SpatialBody {
         return out.set(x(), y());
     }
 
-    default short blockX() { return toBlock(x() + GAP); }
-    default short blockY() { return toBlock(y() + GAP); }
+    default short blockX() { return toBlock(x()); }
+    default short blockY() { return toBlock(y()); }
 
     default double centerX() { return x() + width()/2d; }
     default double centerY() { return y() + height()/2d; }
@@ -38,22 +38,15 @@ public interface SpatialBody {
     default boolean hasFloor() {
         var hitbox = TmpShapes.aabb1;
         hitboxTo(hitbox);
-        hitbox.maxY = hitbox.minY;
-        hitbox.minY -= GAP;
-        hitbox.maxX -= GAP;
-        hitbox.minX += GAP;
 
         short minX = hitbox.blockMinX();
         short maxX = hitbox.blockMaxX();
-        short minY = hitbox.blockMinY();
-        short maxY = hitbox.blockMaxY();
+        short footY = toBlock(hitbox.minY - FLOOR_EPS);
 
-        for (; minY <= maxY; minY++) {
-            for (short x = minX; x <= maxX; x++) {
-                var block = world.getBlock(x, minY);
-                if (block == null || block.type == Block.Type.SOLID) {
-                    return true;
-                }
+        for (short x = minX; x <= maxX; x++) {
+            var block = world.getBlock(x, footY);
+            if (block == null || block.type == Block.Type.SOLID) {
+                return true;
             }
         }
         return false;

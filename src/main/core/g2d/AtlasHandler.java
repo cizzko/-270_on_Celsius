@@ -59,6 +59,7 @@ public final class AtlasHandler extends AssetHandler<Atlas, Void, AtlasHandler.S
             atlas.regions = Map.copyOf(tmpRegions);
             atlas.errorRegion = errorRegion;
 
+            // TODO: а что в смысле 2 раза читаем атлас. Либо читать в loadSync либо тут...
             try (var is = Files.newInputStream(dir.resolve(name + ATLAS_EXT))) {
                 TexturePalette.sampleAtlas(atlas.regions, ImageIO.read(is));
             }

@@ -3,9 +3,17 @@ package core.g2d;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 
-import org.jctools.queues.atomic.MpmcAtomicArrayQueue;
+import core.util.FutureUtil;
+import org.jctools.queues.atomic.MpscAtomicArrayQueue;
 import org.lwjgl.opengl.GL;
 
 import core.Application;
@@ -13,29 +21,159 @@ import core.assets.EventLoopExecutor;
 import core.graphic.effects.AirEffects;
 
 import static core.Global.app;
-import static core.Global.input;
 import static core.Window.glfwHandle;
 import static org.lwjgl.glfw.GLFW.*;
 import static org.lwjgl.opengl.GL11.glClearColor;
-import static org.lwjgl.opengl.GL11C.GL_RGBA;
-import static org.lwjgl.opengl.GL11C.GL_UNSIGNED_BYTE;
-import static org.lwjgl.opengl.GL11C.glReadPixels;
 import static org.lwjgl.opengl.GL46C.GL_COLOR_BUFFER_BIT;
 import static org.lwjgl.opengl.GL46C.glClear;
 
 public final class RenderThread extends Thread implements EventLoopExecutor {
-    private final MpmcAtomicArrayQueue<Runnable> tasks = new MpmcAtomicArrayQueue<>(64);
+    private static final long OFFER_TIMEOUT_NS = 3_000_000_000L; // 3 секунды на запись задачи
+    private static final long TASK_TIMEOUT_NS = 30_000_000_000L; // 30 секунд на выполнение задачи
+    private static final long WAIT_POLL_NS = 100_000_000L;       // перерывы между опросами задачи
+
+    private final MpscAtomicArrayQueue<Runnable> tasks = new MpscAtomicArrayQueue<>(128);
+    private volatile boolean stopped;
 
     public RenderThread() {
         super("RenderThread");
     }
 
     public boolean schedule(Runnable task) {
-        return tasks.offer(task);
+        if (stopped || isTerminated()) {
+            return false;
+        }
+        return tasks.offer(() -> {
+            if (!stopped) {
+                task.run();
+            }
+        });
+    }
+
+    private enum OfferResult {
+        OK, NOT_STARTED, TERMINATED, INTERRUPTED, TIMEOUT
+    }
+
+    private OfferResult offerBlocking(Runnable task) {
+        if (stopped || isTerminated()) {
+            return OfferResult.TERMINATED;
+        }
+        long deadline = System.nanoTime() + OFFER_TIMEOUT_NS;
+        int spins = 0;
+        while (!tasks.offer(task)) {
+            if (stopped || isTerminated()) {
+                return OfferResult.TERMINATED;
+            }
+            if (!isAlive()) {
+                return OfferResult.NOT_STARTED;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                return OfferResult.INTERRUPTED;
+            }
+            if (++spins >= 1000) {
+                spins = 0;
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    return OfferResult.TIMEOUT;
+                }
+                LockSupport.parkNanos(Math.min(remaining, 100_000L));
+            } else {
+                Thread.onSpinWait();
+            }
+        }
+        return OfferResult.OK;
+    }
+
+    private static RuntimeException offerFailure(OfferResult result) {
+        return switch (result) {
+            case NOT_STARTED -> new IllegalStateException("RenderThread not started");
+            case TERMINATED -> new IllegalStateException("RenderThread terminated");
+            case INTERRUPTED -> new IllegalStateException("Interrupted while offering task to RenderThread");
+            case TIMEOUT -> new RejectedExecutionException("Timed out waiting for RenderThread task queue");
+            case OK -> throw new AssertionError("Unexpected OK offer result");
+        };
+    }
+
+    private boolean isTerminated() {
+        return getState() == Thread.State.TERMINATED;
+    }
+
+    private static final class PendingTask<T> {
+        private static final int PENDING = 0;
+        private static final int RUNNING = 1;
+        private static final int CANCELLED = 2;
+
+        final CompletableFuture<T> future = new CompletableFuture<>();
+        private final AtomicInteger state = new AtomicInteger(PENDING);
+
+        boolean tryStart() {
+            return state.compareAndSet(PENDING, RUNNING);
+        }
+
+        void fail(Throwable failure) {
+            if (state.compareAndSet(PENDING, CANCELLED)) {
+                future.completeExceptionally(failure);
+            }
+        }
+
+        void cancel() {
+            if (state.compareAndSet(PENDING, CANCELLED)) {
+                future.cancel(false);
+            }
+        }
     }
 
     public boolean isRenderThread() {
         return Thread.currentThread() == this;
+    }
+
+    private <T> PendingTask<T> submitTask(Callable<? extends T> action) {
+        var task = new PendingTask<T>();
+        OfferResult queued = offerBlocking(() -> {
+            if (stopped) {
+                task.fail(new IllegalStateException("RenderThread terminated"));
+                return;
+            }
+            if (!task.tryStart()) {
+                return;
+            }
+            try {
+                task.future.complete(action.call());
+            } catch (Throwable t) {
+                task.future.completeExceptionally(t);
+            }
+        });
+        if (queued != OfferResult.OK) {
+            task.future.completeExceptionally(offerFailure(queued));
+        } else if (stopped) {
+            task.fail(new IllegalStateException("RenderThread terminated"));
+        }
+        return task;
+    }
+
+    private PendingTask<Void> submitTask(Runnable action) {
+        var task = new PendingTask<Void>();
+        OfferResult queued = offerBlocking(() -> {
+            if (stopped) {
+                task.fail(new IllegalStateException("RenderThread terminated"));
+                return;
+            }
+            if (!task.tryStart()) {
+                return;
+            }
+            try {
+                action.run();
+                task.future.complete(null);
+            } catch (Throwable t) {
+                task.future.completeExceptionally(t);
+            }
+        });
+        if (queued != OfferResult.OK) {
+            task.future.completeExceptionally(offerFailure(queued));
+        } else if (stopped) {
+            task.fail(new IllegalStateException("RenderThread terminated"));
+        }
+        return task;
     }
 
     @Override
@@ -48,19 +186,17 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
             }
         }
 
-        var fut = new CompletableFuture<T>();
-        tasks.offer(() -> {
-            try {
-                fut.complete(action.call());
-            } catch (Throwable t) {
-                fut.completeExceptionally(t);
-            }
-        });
-        return fut;
+        if (isTerminated()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("RenderThread terminated"));
+        }
+
+        return this.<T>submitTask(action).future;
     }
 
     private void executePendingTasks() {
-        tasks.drain(Runnable::run);
+        var queue = tasks;
+        if (!queue.isEmpty()) // в теории гонка, но не важно, гоняем каждый такт
+            queue.drain(Runnable::run);
     }
 
     private volatile int framerate = -1;
@@ -136,7 +272,15 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
     }
 
     public void run() {
+        try {
+            runLoop();
+        } finally {
+            stopped = true;
+            executePendingTasks();
+        }
+    }
 
+    private void runLoop() {
         glfwMakeContextCurrent(glfwHandle);
         GL.createCapabilities(true);
 
@@ -162,7 +306,6 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
         var queue = Render.queue();
         var buffer = queue.buffer;
         while (app.isRunning()) {
-            updateTime();
             executePendingTasks();
 
             if (buffer.tryConsume()) {
@@ -193,9 +336,10 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
                     }
                 }
                 glfwSwapBuffers(glfwHandle);
+                updateTime();
             } else {
                 //ага костылим??
-                glfwWaitEventsTimeout(0.001);
+                // glfwWaitEventsTimeout(0.001);
             }
 
             nextFrame();
@@ -236,16 +380,78 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
             }
         }
 
-        var fut = new CompletableFuture<Void>();
-        tasks.offer(() -> {
+        if (isTerminated()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("RenderThread terminated"));
+        }
+
+        return submitTask(action).future;
+    }
+
+    @Override
+    public void submitAndWait(Runnable action) {
+        if (isRenderThread()) {
+            action.run();
+            return;
+        }
+        ensureStarted();
+        await(submitTask(action));
+    }
+
+    @Override
+    public <T> T submitAndWait(Callable<? extends T> action) {
+        if (isRenderThread()) {
             try {
-                action.run();
-                fut.complete(null);
+                return action.call();
             } catch (Throwable t) {
-                fut.completeExceptionally(t);
+                FutureUtil.uncheckedThrow(t);
+                return null; // unreachable
             }
-        });
-        return fut;
+        }
+        ensureStarted();
+        return await(this.<T>submitTask(action));
+    }
+
+    private void ensureStarted() {
+        if (!isAlive()) {
+            throw new IllegalStateException(isTerminated()
+                    ? "RenderThread terminated"
+                    : "RenderThread not started");
+        }
+    }
+
+    private <T> T await(PendingTask<T> task) {
+        long deadline = System.nanoTime() + TASK_TIMEOUT_NS;
+        boolean interrupted = false;
+        try {
+            while (true) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    task.cancel();
+                    throw new IllegalStateException("Timed out waiting for RenderThread task");
+                }
+                try {
+                    return task.future.get(Math.min(remaining, WAIT_POLL_NS), TimeUnit.NANOSECONDS);
+                } catch (InterruptedException e) {
+                    // GL state sync must not be abandoned while its task may still run:
+                    // finish waiting and restore the interrupt flag afterwards.
+                    interrupted = true;
+                } catch (TimeoutException e) {
+                    if (isTerminated()) {
+                        task.cancel();
+                        throw new IllegalStateException("RenderThread terminated while waiting for task");
+                    }
+                } catch (ExecutionException e) {
+                    FutureUtil.uncheckedThrow(e.getCause());
+                    throw new AssertionError("unreachable");
+                } catch (CancellationException e) {
+                    throw new IllegalStateException("RenderThread task cancelled", e);
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     public void ensureThisThread() {
@@ -255,6 +461,17 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
 
     @Override
     public void execute(Runnable action) {
-        tasks.offer(action);
+        if (isRenderThread()) {
+            action.run();
+            return;
+        }
+        OfferResult result = offerBlocking(() -> {
+            if (!stopped) {
+                action.run();
+            }
+        });
+        if (result != OfferResult.OK) {
+            throw offerFailure(result);
+        }
     }
 }

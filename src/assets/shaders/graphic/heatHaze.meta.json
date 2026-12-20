@@ -1,0 +1,19 @@
+{
+  "attributes": {
+    "a_pos": {
+      "size": 2,
+      "type": "FLOAT",
+      "format": "DIRECT"
+    },
+    "a_uv": {
+      "size": 2,
+      "type": "FLOAT",
+      "format": "DIRECT"
+    },
+    "a_intensity": {
+      "size": 1,
+      "type": "FLOAT",
+      "format": "DIRECT"
+    }
+  }
+}

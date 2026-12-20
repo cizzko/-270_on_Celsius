@@ -8,7 +8,7 @@ import java.nio.file.StandardCopyOption
 plugins {
     java
     id("org.beryx.jlink") version "4.0.2"
-    id("com.github.ben-manes.versions") version "0.54.0"
+    id("com.github.ben-manes.versions") version "0.67.0"
 }
 
 val MAIN_CLASS  = "core.Main"
@@ -70,7 +70,7 @@ tasks.classes {
     dependsOn(generateUniforms)
 }
 
-val lwjglVersion = "3.4.1"
+val lwjglVersion = "3.4.3"
 val lwjglNatives = Pair(
     System.getProperty("os.name")!!,
     System.getProperty("os.arch")!!
@@ -128,32 +128,32 @@ java {
 configurations["toolsImplementation"].extendsFrom(configurations["implementation"])
 
 dependencies {
-    implementation("org.jctools:jctools-core:4.0.6")
-    implementation("it.unimi.dsi:fastutil:8.5.18")
+    implementation("org.jctools:jctools-core:4.0.7")
+    implementation("it.unimi.dsi:fastutil:8.5.19")
     implementation("org.apache.logging.log4j:log4j-api:3.0.0-beta2")
     implementation("org.apache.logging.log4j:log4j-core:3.0.0-beta2")
     implementation("org.apache.logging.log4j:log4j-iostreams:3.0.0-beta2")
 
-    implementation("com.fasterxml.jackson.core:jackson-databind:2.22.0")
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.22.4")
     implementation("org.jetbrains:annotations:26.1.0")
 
-    val asmVersion = "9.10.1"
+    val asmVersion = "9.11.1"
     "toolsImplementation"("org.ow2.asm:asm:$asmVersion")
     "toolsImplementation"("org.ow2.asm:asm-tree:$asmVersion")
     "toolsImplementation"("org.ow2.asm:asm-analysis:$asmVersion")
 
     implementation(platform("org.lwjgl:lwjgl-bom:$lwjglVersion"))
-    implementation("org.lwjgl", "lwjgl")
-    implementation("org.lwjgl", "lwjgl-glfw")
-    implementation("org.lwjgl", "lwjgl-opengl")
-    implementation("org.lwjgl", "lwjgl-jemalloc")
-    implementation("org.lwjgl", "lwjgl-openal")
+    implementation("org.lwjgl:lwjgl")
+    implementation("org.lwjgl:lwjgl-glfw")
+    implementation("org.lwjgl:lwjgl-opengl")
+    implementation("org.lwjgl:lwjgl-jemalloc")
+    implementation("org.lwjgl:lwjgl-openal")
 
-    runtimeOnly("org.lwjgl", "lwjgl", classifier = lwjglNatives)
-    runtimeOnly("org.lwjgl", "lwjgl-glfw", classifier = lwjglNatives)
-    runtimeOnly("org.lwjgl", "lwjgl-opengl", classifier = lwjglNatives)
-    runtimeOnly("org.lwjgl", "lwjgl-jemalloc", classifier = lwjglNatives)
-    runtimeOnly("org.lwjgl", "lwjgl-openal", classifier = lwjglNatives)
+    runtimeOnly("org.lwjgl:lwjgl:$lwjglVersion:$lwjglNatives")
+    runtimeOnly("org.lwjgl:lwjgl-glfw:$lwjglVersion:$lwjglNatives")
+    runtimeOnly("org.lwjgl:lwjgl-opengl:$lwjglVersion:$lwjglNatives")
+    runtimeOnly("org.lwjgl:lwjgl-jemalloc:$lwjglVersion:$lwjglNatives")
+    runtimeOnly("org.lwjgl:lwjgl-openal:$lwjglVersion:$lwjglNatives")
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.7.1")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
@@ -283,14 +283,50 @@ tasks.run {
 val copyNativesToJpackage = tasks.register("copyNativesToJpackage") {
     dependsOn(extractNatives)
     doLast {
-        val nativesDir = layout.buildDirectory.dir("natives/windows/x64/org/lwjgl").get().asFile
-        val appDir = layout.buildDirectory.dir("jpackage/celsius/app").get().asFile
-        appDir.mkdirs()
-        Files.walk(nativesDir.toPath())
-            .filter { it.fileName.toString().endsWith(".dll") }
-            .forEach { dll: Path ->
-                Files.copy(dll, appDir.toPath().resolve(dll.fileName.toString()), StandardCopyOption.REPLACE_EXISTING)
+        val nativesDir = layout.buildDirectory.dir("natives").get().asFile
+        val jpackageDir = layout.buildDirectory.dir("jpackage").get().asFile
+        if (!nativesDir.isDirectory) {
+            throw GradleException("Native libraries directory $nativesDir does not exist; extractNatives must run first")
+        }
+
+        // Каталог с celsius.cfg — это $APPDIR, на который ссылается -Dorg.lwjgl.librarypath в конфиге.
+        // Раскладка зависит от платформы: Windows — jpackage/celsius/app, Linux — jpackage/celsius/lib/app,
+        // жёсткий app/ вне Windows указывает в никуда.
+        val appDir = if (jpackageDir.isDirectory) {
+            Files.walk(jpackageDir.toPath()).use { stream ->
+                stream.filter { it.fileName.toString() == "celsius.cfg" }.findFirst().orElse(null)?.parent
             }
+        } else {
+            null
+        }
+
+        if (appDir == null) {
+            logger.warn("copyNativesToJpackage: celsius.cfg not found under $jpackageDir, skipping (run jpackageImage first)")
+        } else {
+            // extractNatives распаковывает нативы только хост-платформы (lwjglNatives выше)
+            // в build/natives/<os>/<arch>/org/lwjgl/**, поэтому windows/x64 здесь неверен вне Windows.
+            // Копируем плоско рядом с cfg: LWJGL с librarypath=$APPDIR ищет сначала bundled-путь
+            // (<os>/<arch>/org/lwjgl/<lib>), потом просто <APPDIR>/<lib>.
+            Files.walk(nativesDir.toPath()).use { stream ->
+                val copied = stream
+                    .filter { Files.isRegularFile(it) }
+                    .filter { file ->
+                        val name = file.fileName.toString()
+                        val isNative = name.endsWith(".dll") || name.endsWith(".dylib") ||
+                            name.endsWith(".so") || name.contains(".so.")
+                        isNative && file.none { it.toString() == "META-INF" }
+                    }
+                    .map { lib: Path ->
+                        Files.copy(lib, appDir.resolve(lib.fileName.toString()), StandardCopyOption.REPLACE_EXISTING)
+                        lib.fileName.toString()
+                    }
+                    .toList()
+                if (copied.isEmpty()) {
+                    throw GradleException("No native libraries (.dll/.so/.dylib) found under $nativesDir")
+                }
+                logger.lifecycle("copyNativesToJpackage: copied ${copied.size} natives to $appDir: $copied")
+            }
+        }
     }
 }
 

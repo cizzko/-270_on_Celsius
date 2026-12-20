@@ -18,6 +18,7 @@ import core.math.Vector2f;
 
 import static core.Global.*;
 import static core.World.Creatures.Player.Player.noClip;
+import static core.WorldCoordinates.FLOOR_EPS;
 import static core.WorldCoordinates.toBlock;
 import static java.lang.Math.*;
 
@@ -33,10 +34,10 @@ public final class Physics {
     // Минимальное смещение, при котором происходит движение. Не вижу смысла сжигать процессор ради меньших значений
     private static final float MOVE_THRESHOLD = 0;// 1e-6f;
 
-    // Скорость, которая набирается при падении ровно с 5 блоков
-    private static final float FALL_DAMAGE_SPEED_THRESHOLD = 0.35f; // sqrt(2 * GRAVITY * 5)
-    // Множитель, гарантирующий ровно 10 ХП урона при падении с 5 блоков для сущности с массой 1.0 (эталон - игрок)
-    private static final float FALL_DAMAGE_MULTIPLIER = 10f / (FALL_DAMAGE_SPEED_THRESHOLD*FALL_DAMAGE_SPEED_THRESHOLD);
+    // Скорость, которая набирается при падении примерно с 5 блоков (sqrt(2 * GRAVITY * 5) ≈ 0.35136)
+    private static final float FALL_DAMAGE_SPEED_THRESHOLD = 0.35f;
+    // Множитель для impact = m_norm * v² / 2, дающий 10 ХП при падении с 5 блоков для нормированной массы 1.0 (эталон - игрок)
+    private static final float FALL_DAMAGE_MULTIPLIER = 20f / (FALL_DAMAGE_SPEED_THRESHOLD*FALL_DAMAGE_SPEED_THRESHOLD);
 
     private static volatile boolean paused;
 
@@ -138,17 +139,20 @@ public final class Physics {
         entityPool.forEach(Entity::update);
     }
 
+    private static final double CONTACT_SNAP_EPS = 1e-4;
+
     private static void moveDelta(LivingEntity ent, float dx, float dy) {
         ent.hitboxTo(entityHitbox);
         entityHitbox.move(dx, dy);
 
-        final float SCAN_EPS = 0.01f;
-        short minX = toBlock(entityHitbox.minX + SCAN_EPS);
-        short minY = toBlock(entityHitbox.minY + SCAN_EPS);
-        short maxX = toBlock(entityHitbox.maxX - SCAN_EPS);
-        short maxY = toBlock(entityHitbox.maxY - SCAN_EPS);
+        short minX = entityHitbox.blockMinX();
+        short minY = entityHitbox.blockMinY();
+        short maxX = entityHitbox.blockMaxX();
+        short maxY = entityHitbox.blockMaxY();
 
         boolean collided = false;
+        boolean resolvedY = false;
+        boolean landed = false;
 
         for (short y = minY; y <= maxY; y++) {
             for (short x = minX; x <= maxX; x++) {
@@ -166,20 +170,44 @@ public final class Physics {
                     var offsetVec = entityHitbox.overlapTo(blockHitbox, tmp1);
 
                     entityHitbox.move(offsetVec);
+                    snapContactFace(entityHitbox, offsetVec.x, offsetVec.y);
                     collided = true;
+                    if (offsetVec.y != 0) {
+                        resolvedY = true;
+                        if (dy < 0 && offsetVec.y > 0) {
+                            landed = true;
+                        }
+                    }
                 }
             }
         }
 
+        ent.setPosition(entityHitbox.minX, entityHitbox.minY);
         if (collided) {
             var vel = ent.velocity();
             if (abs(dx) > 0) vel.x = 0;
-            if (abs(dy) > 0) {
-                entityFall(ent);
+            if (abs(dy) > 0 && resolvedY) {
+                if (landed) {
+                    entityFall(ent, vel.y);
+                }
                 vel.y = 0;
             }
         }
-        ent.setPosition(entityHitbox.minX, entityHitbox.minY);
+    }
+
+    /// Прижимает контактную грань AABB к целой границе блока после выталкивания,
+    /// чтобы убрать float-остаток (~1e-7), который иначе попадает в floor().
+    private static void snapContactFace(AABB box, float ox, float oy) {
+        if (oy > 0) box.minY = snapToBlock(box.minY);
+        else if (oy < 0) box.maxY = snapToBlock(box.maxY);
+
+        if (ox > 0) box.minX = snapToBlock(box.minX);
+        else if (ox < 0) box.maxX = snapToBlock(box.maxX);
+    }
+
+    private static double snapToBlock(double v) {
+        double rounded = Math.rint(v);
+        return Math.abs(v - rounded) <= CONTACT_SNAP_EPS ? rounded : v;
     }
 
     private static void updateMovement() {
@@ -300,11 +328,9 @@ public final class Physics {
             moveDelta(ent, 0, dy);
     }
 
-    private static void entityFall(LivingEntity ent) {
-
-        var vel = ent.velocity();
-        if (vel.y < -FALL_DAMAGE_SPEED_THRESHOLD && ent.hasFloor()) {
-            float impact = (ent.mass() * WEIGHT_FACTOR) * (vel.y * vel.y) / 2f;
+    private static void entityFall(LivingEntity ent, float velocityY) {
+        if (velocityY < -FALL_DAMAGE_SPEED_THRESHOLD) {
+            float impact = (ent.mass() * WEIGHT_FACTOR) * (velocityY * velocityY) / 2f;
             int damage = (int) floor(impact * FALL_DAMAGE_MULTIPLIER);
 
             // TODO: Необходимо что-то придумать с распределением урона по площади контакта
@@ -321,17 +347,14 @@ public final class Physics {
         entityHitbox.clampToWorld();
 
         short minX = entityHitbox.blockMinX();
-        short minY = (short) (entityHitbox.blockMinY() - 1);
         short maxX = entityHitbox.blockMaxX();
-        short maxY = entityHitbox.blockMaxY();
+        short footY = toBlock(entityHitbox.minY - FLOOR_EPS);
 
         float resistance = 0;
-        for (; minY <= maxY; minY++) {
-            for (short x = minX; x <= maxX; x++) {
-                var block = world.getBlock(x, minY);
-                if (block != null) {
-                    resistance = max(resistance, block.resistance);
-                }
+        for (short x = minX; x <= maxX; x++) {
+            var block = world.getBlock(x, footY);
+            if (block != null && block.type == Block.Type.SOLID) {
+                resistance = max(resistance, block.resistance);
             }
         }
         float friction = resistance / 100f;
@@ -352,6 +375,9 @@ public final class Physics {
 
         for (; minY <= maxY; minY++) {
             for (short x = minX; x <= maxX; x++) {
+                if (!entityHitbox.intersects(x, minY, x + 1, minY + 1)) {
+                    continue;
+                }
                 if (world.isBlockType(x, minY, Block.Type.SOLID)) {
                     return true;
                 }

@@ -1,0 +1,16 @@
+uniform vec2 u_logical_ratio;
+
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_color;
+layout(location = 2) in vec2 a_uv;
+
+flat out vec4 v_color;
+out vec2 v_uv;
+
+void main() {
+    v_color = a_color;
+    v_uv = a_uv;
+
+    vec2 clip_space_pos = a_pos * u_logical_ratio;
+    gl_Position = vec4(clip_space_pos, 0, 1);
+}

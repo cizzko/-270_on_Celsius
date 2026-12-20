@@ -74,6 +74,7 @@ public class Settings extends Dialog {
             {
                 settingsGraphics.align(Align.TOP_LEFT);
                 settingsGraphics.pad(20);
+                // TODO vsync на RenderThread должен поменяться
                 settingsGraphics.cell(toggleButtonLocalized("Vertical sync", Styles.DEFAULT_TOGGLE_BUTTON, gameSettings.verticalSync,
                         () -> modifySettings(s -> s.verticalSync = !s.verticalSync)),
                         c -> c.widget.isClicked = gameSettings.verticalSync);

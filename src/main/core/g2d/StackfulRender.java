@@ -1,7 +1,7 @@
 package core.g2d;
 
 import core.Global;
-import core.g2d.UniformBuffer.Uniform;
+import core.gen.Uniforms;
 import core.graphic.Camera;
 import core.graphic.Color;
 import core.math.Vector2f;
@@ -62,12 +62,12 @@ public final class StackfulRender {
 
         var uniformBuffer = uniformBuffer();
         var ublockObj = uniformBuffer.allocate(Shaders.repeat);
-        ublockObj.push(Uniform.of("u_logical_ratio", Global.camera.projectionScale));
+        ublockObj.pushVec2f(Uniforms.RepeatShader.u_logical_ratio, Global.camera.projectionScale);
         // Здесь допустимо отсечение до float, поскольку рендерятся группы тайлов
         var camPos = Global.camera.position;
-        ublockObj.push(Uniform.of("u_camera_pos", camPos.xf(), camPos.yf()));
-        ublockObj.push(Uniform.of("u_reg_uv", u1, v1));
-        ublockObj.push(Uniform.of("u_reg_size", u2 - u1, v2 - v1));
+        ublockObj.pushVec2f(Uniforms.RepeatShader.u_camera_pos, camPos.xf(), camPos.yf());
+        ublockObj.pushVec2f(Uniforms.RepeatShader.u_reg_uv, u1, v1);
+        ublockObj.pushVec2f(Uniforms.RepeatShader.u_reg_size, u2 - u1, v2 - v1);
 
         int ublock = uniformBuffer.push(ublockObj);
 
@@ -148,8 +148,10 @@ public final class StackfulRender {
             if (ublock == StateFrame.UBLOCK_UNSET) {
                 var uniformBuffer = uniformBuffer();
                 var block = uniformBuffer.allocate(shader);
-                block.push(Uniform.of("u_logical_ratio", logicalRatio));
-                block.push(Uniform.of("u_camera_pos", cameraPosition));
+                if ((shader.defaultCompatibilitySet & Shader.HAS_u_logical_ratio) != 0)
+                    block.pushVec2f(Uniforms.DefaultShader.u_logical_ratio, logicalRatio);
+                if ((shader.defaultCompatibilitySet & Shader.HAS_u_camera_pos) != 0)
+                    block.pushVec2f(Uniforms.DefaultShader.u_camera_pos, cameraPosition);
                 return uniformBuffer.push(block);
             }
             return ublock;

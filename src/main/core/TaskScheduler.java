@@ -1,6 +1,7 @@
 package core;
 
 import core.assets.EventLoopExecutor;
+import core.util.FutureUtil;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import org.jetbrains.annotations.NotNull;
 
@@ -43,12 +44,12 @@ public final class TaskScheduler implements EventLoopExecutor {
 
     public <T> CompletableFuture<T> post(Callable<? extends T> task, float delay) {
         Objects.requireNonNull(task);
-        if (!running) {
-            return CompletableFuture.failedFuture(new RejectedExecutionException("TaskScheduler has been shutdown: " + task));
-        }
 
         var future = new TaskImpl<T>(delay, task);
         synchronized (tasks) {
+            if (!running) {
+                return CompletableFuture.failedFuture(new RejectedExecutionException("TaskScheduler has been shutdown: " + task));
+            }
             tasks.add(future);
         }
         return future.result;
@@ -114,7 +115,7 @@ public final class TaskScheduler implements EventLoopExecutor {
                 return CompletableFuture.failedFuture(t);
             }
         }
-        return null;
+        return post(action);
     }
 
     @Override
@@ -130,19 +131,41 @@ public final class TaskScheduler implements EventLoopExecutor {
     }
 
     @Override
+    public void submitAndWait(Runnable action) {
+        if (isExecutorThread()) {
+            action.run();
+            return;
+        }
+        FutureUtil.join(submit(action));
+    }
+
+    @Override
+    public <T> T submitAndWait(Callable<? extends T> action) {
+        if (isExecutorThread()) {
+            try {
+                return action.call();
+            } catch (Throwable t) {
+                FutureUtil.uncheckedThrow(t);
+                return null; // unreachable
+            }
+        }
+        return FutureUtil.join(submit(action));
+    }
+
+    @Override
     public void execute(@NotNull Runnable action) {
         post(action);
     }
 
     public void shutdown() {
-        running = false;
-
         var tq = tasks;
-        synchronized (tasks) {
+        synchronized (tq) {
+            running = false;
             for (int i = 0; i < tq.size; i++) {
                 tq.a[i].result.cancel(true);
                 tq.a[i] = null;
             }
+            tq.size = 0;
         }
     }
 

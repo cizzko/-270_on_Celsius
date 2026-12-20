@@ -21,12 +21,9 @@ public final class Mesh implements Disposable {
         vbo = OpenGL.createBuffer();
     }
 
-    public static void resetBindState() {
-    }
-
     public void setDirty(boolean state) { dirty = state; }
 
-    public void setup(VertexFormat format, @Nullable ElementBufferObject ebo) {
+    public void setup(VertexFormat format) {
         if (atLeastOneBind) {
             atLeastOneBind = false;
         } else {
@@ -36,12 +33,10 @@ public final class Mesh implements Disposable {
             vertexFormatChanged = false;
         }
 
-        glBindVertexArray(format.getVAO());
-
+        format.bind();
         format.bindVBO(vbo);
         if (!OpenGL.DSA) {
             format.enableAttributes();
-            // if (ebo != null) ebo.bind();
         }
     }
 
@@ -67,7 +62,7 @@ public final class Mesh implements Disposable {
         }
 
         var format = vertexFormat;
-        setup(format, ebo);
+        setup(format);
 
         if (dirty) {
             int stride = format.vertexByteSize();

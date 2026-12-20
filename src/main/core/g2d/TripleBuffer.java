@@ -4,7 +4,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Objects;
 
-public final class TripleBuffer {
+final class TripleBuffer {
     final RenderList[] storage;
 
     private int write_idx  = 0;
@@ -30,12 +30,12 @@ public final class TripleBuffer {
         }
     }
 
-    public TripleBuffer(RenderList[] storage) {
+    TripleBuffer(RenderList[] storage) {
         // assert storage.length == 3;
         this.storage = storage;
     }
 
-    public RenderList produce(RenderList value) {
+    RenderList produce(RenderList value) {
         Objects.requireNonNull(value);
         STORAGE_ARRAY.setRelease(storage, write_idx, value);
 
@@ -45,7 +45,7 @@ public final class TripleBuffer {
         return (RenderList) STORAGE_ARRAY.getAcquire(storage, write_idx);
     }
 
-    public boolean tryConsume() {
+    boolean tryConsume() {
         boolean hasNewData = (boolean) HAS_NEW_DATA.getAcquire(this);
         if (!hasNewData) {
             return false;
@@ -57,7 +57,7 @@ public final class TripleBuffer {
         return true;
     }
 
-    public RenderList peek() {
+    RenderList peek() {
         var acquire = (RenderList) STORAGE_ARRAY.getAcquire(storage, read_idx);
         Objects.requireNonNull(acquire);
         return acquire;

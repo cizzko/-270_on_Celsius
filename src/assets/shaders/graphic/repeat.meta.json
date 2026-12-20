@@ -1,0 +1,19 @@
+{
+  "attributes": {
+    "a_pos": {
+      "size": 2,
+      "type": "FLOAT",
+      "format": "DIRECT"
+    },
+    "a_color": {
+      "size": 4,
+      "type": "UNSIGNED_BYTE",
+      "format": "NORMALIZED"
+    },
+    "a_uv": {
+      "size": 1,
+      "type": "UNSIGNED_INT",
+      "format": "DIRECT"
+    }
+  }
+}

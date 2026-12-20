@@ -1,15 +1,17 @@
 package core.graphic.effects.particle;
 
+import core.g2d.Shader;
+
 public final class ParticleType {
     public final String name;
     public final GpuParticleBuffer buffer;
-    public final GpuInstancedShader shader;
+    public final Shader shader;
     public final int maxInstances;
     public final int floatStride;
 
     public static final int SPHERE_FLOATS = 8;
 
-    public ParticleType(String name, GpuParticleBuffer buffer, GpuInstancedShader shader, int maxInstances) {
+    public ParticleType(String name, GpuParticleBuffer buffer, Shader shader, int maxInstances) {
         this.name = name;
         this.buffer = buffer;
         this.shader = shader;

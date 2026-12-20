@@ -4,16 +4,18 @@ import core.content.entity.LivingEntity;
 import core.math.AABB;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.function.Consumer;
 
 import static core.WorldCoordinates.*;
-import static core.content.entity.comp.DrawComponent.GAP;
 
 /// Линейное Квадродерево на основе кодов Мортона
 public final class EntityIndex {
     final AABB tmp = new AABB();
     final ObjectArrayList<EntityRef> elements = new ObjectArrayList<>();
+    private int[] maxEndTree = new int[0];
+    private int treeBase = 1;
 
     public void presize(int size) {
         elements.ensureCapacity(size);
@@ -33,11 +35,6 @@ public final class EntityIndex {
     public void insert(LivingEntity entity) {
         entity.hitboxTo(tmp);
 
-        tmp.minX += GAP;
-        tmp.maxX -= GAP;
-        tmp.minY += GAP;
-        tmp.maxY -= GAP;
-
         short minX = tmp.blockMinX();
         short minY = tmp.blockMinY();
         short maxX = tmp.blockMaxX();
@@ -50,79 +47,117 @@ public final class EntityIndex {
 
     public void build() {
         elements.sort(MortonComparator.INSTANCE);
+
+        int n = elements.size();
+        int base = 1;
+        while (base < n) {
+            base <<= 1;
+        }
+        treeBase = base;
+        if (maxEndTree.length != base * 2) {
+            maxEndTree = new int[base * 2];
+        } else {
+            Arrays.fill(maxEndTree, 0);
+        }
+
+        for (int i = 0; i < n; i++) {
+            maxEndTree[base + i] = elements.get(i).mortonEnd;
+        }
+        for (int i = base - 1; i > 0; i--) {
+            int left = maxEndTree[i << 1];
+            int right = maxEndTree[i << 1 | 1];
+            maxEndTree[i] = Integer.compareUnsigned(left, right) >= 0 ? left : right;
+        }
     }
 
     public void intersect(LivingEntity entity, Consumer<LivingEntity> action) {
         entity.hitboxTo(tmp);
-        intersect(tmp.minX, tmp.minY, tmp.width(), tmp.height(), action);
+        intersect(tmp.minX, tmp.minY, tmp.maxX - tmp.minX, tmp.maxY - tmp.minY, action);
     }
 
     public boolean any(double x, double y, double width, double height) {
-        short minX = toBlock(x);
-        short minY = toBlock(y);
-        short maxX = toBlock(x + width);
-        short maxY = toBlock(y + height);
+        short minX = toBlockMin(x);
+        short minY = toBlockMin(y);
+        short maxX = toBlockMax(x + width);
+        short maxY = toBlockMax(y + height);
 
-        int searchMin = encode(minX, minY);
-        int startIndex = lowerBound(searchMin);
+        return query(encode(minX, minY), encode(maxX, maxY),
+                x, y, x + width, y + height, null, true);
+    }
 
-        int size = elements.size();
-        if (startIndex >= size) {
+    public void intersect(double x, double y, double width, double height, Consumer<LivingEntity> action) {
+        short minX = toBlockMin(x);
+        short minY = toBlockMin(y);
+        short maxX = toBlockMax(x + width);
+        short maxY = toBlockMax(y + height);
+
+        query(encode(minX, minY), encode(maxX, maxY),
+                x, y, x + width, y + height, action, false);
+    }
+
+    private boolean query(int searchMin, int searchMax,
+                          double minX, double minY, double maxX, double maxY,
+                          Consumer<LivingEntity> action, boolean stopAtFirst) {
+        int limit = upperBoundStart(searchMax);
+        if (limit == 0 || elements.isEmpty()) {
+            return false;
+        }
+        if (Integer.compareUnsigned(maxEndTree[1], searchMin) < 0) {
+            return false;
+        }
+        return queryNode(1, 0, treeBase, limit, searchMin,
+                minX, minY, maxX, maxY, action, stopAtFirst);
+    }
+
+    private boolean queryNode(int node, int left, int right, int limit, int searchMin,
+                              double minX, double minY, double maxX, double maxY,
+                              Consumer<LivingEntity> action, boolean stopAtFirst) {
+        if (left >= limit || Integer.compareUnsigned(maxEndTree[node], searchMin) < 0) {
+            return false;
+        }
+        if (right - left == 1) {
+            if (left >= elements.size()) {
+                return false;
+            }
+            var ent = elements.get(left);
+            if (Integer.compareUnsigned(ent.mortonEnd, searchMin) < 0) {
+                return false;
+            }
+            ent.entity.hitboxTo(tmp);
+            if (tmp.intersects(minX, minY, maxX, maxY)) {
+                if (action != null) {
+                    action.accept(ent.entity);
+                }
+                return true;
+            }
             return false;
         }
 
-        Object[] e = elements.elements();
-        int searchMax = encode(maxX, maxY);
-        for (int i = startIndex; i < size; i++) {
-            var ent = (EntityRef) e[i];
-
-            if (Integer.compareUnsigned(ent.mortonStart, searchMax) > 0) {
-                break;
-            }
-            if (Integer.compareUnsigned(ent.mortonEnd, searchMin) < 0) {
-                continue;
-            }
-
-            ent.entity.hitboxTo(tmp);
-            if (tmp.intersects(x, y, x+width, y+height)) {
-                return true;
-            }
+        int mid = (left + right) >>> 1;
+        boolean found = queryNode(node << 1, left, mid, limit, searchMin,
+                minX, minY, maxX, maxY, action, stopAtFirst);
+        if (found && stopAtFirst) {
+            return true;
         }
-        return false;
+        boolean foundRight = queryNode(node << 1 | 1, mid, right, limit, searchMin,
+                minX, minY, maxX, maxY, action, stopAtFirst);
+        return found || foundRight;
     }
 
-    public void intersect(double x, double y, float width, float height, Consumer<LivingEntity> action) {
-
-        short minX = toBlock(x);
-        short minY = toBlock(y);
-        short maxX = toBlock(x + width);
-        short maxY = toBlock(y + height);
-
-        int searchMin = encode(minX, minY);
-        int startIndex = lowerBound(searchMin);
-
-        int size = elements.size();
-        if (startIndex >= size) {
-            return;
-        }
-
+    private int upperBoundStart(int searchMax) {
+        int low = 0;
+        int high = elements.size();
         Object[] e = elements.elements();
-        int searchMax = encode(maxX, maxY);
-        for (int i = startIndex; i < size; i++) {
-            var ent = (EntityRef) e[i];
-
-            if (Integer.compareUnsigned(ent.mortonStart, searchMax) > 0) {
-                break;
-            }
-            if (Integer.compareUnsigned(ent.mortonEnd, searchMin) < 0) {
-                continue;
-            }
-
-            ent.entity.hitboxTo(tmp);
-            if (tmp.intersects(x, y, x+width, y+height)) {
-                action.accept(ent.entity);
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            var ent = (EntityRef) e[mid];
+            if (Integer.compareUnsigned(ent.mortonStart, searchMax) <= 0) {
+                low = mid + 1;
+            } else {
+                high = mid;
             }
         }
+        return low;
     }
 
     public void clear() {
@@ -142,24 +177,5 @@ public final class EntityIndex {
         public int compare(EntityRef o1, EntityRef o2) {
             return Integer.compareUnsigned(o1.mortonStart, o2.mortonStart);
         }
-    }
-
-    private int lowerBound(int targetMin) {
-        int low = 0;
-        int high = elements.size() - 1;
-        int result = elements.size();
-
-        Object[] e = elements.elements();
-        while (low <= high) {
-            int mid = (low + high) >>> 1;
-            var ent = (EntityRef) e[mid];
-            if (Integer.compareUnsigned(ent.mortonEnd, targetMin) >= 0) {
-                result = mid;
-                high = mid - 1;
-            } else {
-                low = mid + 1;
-            }
-        }
-        return result;
     }
 }

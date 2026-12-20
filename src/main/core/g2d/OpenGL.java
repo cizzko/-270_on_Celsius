@@ -12,28 +12,79 @@ import java.util.List;
 import static org.lwjgl.opengl.ARBBindlessTexture.*;
 import static org.lwjgl.opengl.GL46C.*;
 
-final class OpenGL {
+public final class OpenGL {
     private OpenGL() {}
 
     public static void saveHandle(int glHandle) {
-        if (GL_ARB_bindless_texture) {
-            Global.renderThread.schedule(() -> {
-                long texHandle = glGetTextureHandleARB(glHandle);
-                BindlessBinding.handlesByTex[glHandle] = texHandle;
-                glMakeTextureHandleResidentARB(texHandle);
-            });
+        if (!GL_ARB_bindless_texture) {
+            return;
         }
+        runOnRenderThread(() -> fetchTextureHandle(glHandle));
     }
 
     public static void deleteHandle(int glHandle) {
-        if (GL_ARB_bindless_texture) {
-            long texHandle = BindlessBinding.handlesByTex[glHandle];
-            Global.renderThread.schedule(() -> {
-                if (glIsTextureHandleResidentARB(texHandle)) {
-                    glMakeTextureHandleNonResidentARB(texHandle);
-                }
-            });
+        if (!GL_ARB_bindless_texture) {
+            return;
         }
+        runOnRenderThread(() -> {
+            if (glHandle < 0 || glHandle >= BindlessBinding.handlesByTex.length) {
+                return;
+            }
+            long texHandle = BindlessBinding.handlesByTex[glHandle];
+            BindlessBinding.handlesByTex[glHandle] = 0;
+            if (texHandle != 0 && glIsTextureHandleResidentARB(texHandle)) {
+                glMakeTextureHandleNonResidentARB(texHandle);
+            }
+        });
+    }
+
+    private static void runOnRenderThread(Runnable task) {
+        var rt = Global.renderThread;
+        if (rt == null || rt.isRenderThread()) {
+            runQuietly(task);
+            return;
+        }
+        if (rt.getState() == Thread.State.TERMINATED) {
+            Application.log.error("[OpenGL] render thread terminated, skipping handle task");
+            return;
+        }
+        if (!rt.isAlive()) {
+            // Not started yet (Window.init window, sole starter is the calling main thread): run inline.
+            runQuietly(task);
+            return;
+        }
+        try {
+            rt.submitAndWait(task);
+        } catch (Exception e) {
+            Application.log.error("[OpenGL] render-thread handle task failed", e);
+        }
+    }
+
+    private static void runQuietly(Runnable task) {
+        try {
+            task.run();
+        } catch (RuntimeException e) {
+            Application.log.error("[OpenGL] render-thread handle task failed", e);
+        }
+    }
+
+    private static void fetchTextureHandle(int glHandle) {
+        if (glHandle <= 0 || glHandle >= BindlessBinding.handlesByTex.length) {
+            Application.log.error("[OpenGL] saveHandle: invalid texture id {}", glHandle);
+            return;
+        }
+        if (!glIsTexture(glHandle)) {
+            Application.log.error("[OpenGL] saveHandle: texture {} does not exist", glHandle);
+            return;
+        }
+        long texHandle = glGetTextureHandleARB(glHandle);
+        if (texHandle == 0) {
+            Application.log.error("[OpenGL] saveHandle: glGetTextureHandleARB({}) returned 0, glError=0x{}",
+                    glHandle, Integer.toHexString(glGetError()));
+            return;
+        }
+        BindlessBinding.handlesByTex[glHandle] = texHandle;
+        glMakeTextureHandleResidentARB(texHandle);
     }
 
     public static int createVertexArrays() {
@@ -54,9 +105,12 @@ final class OpenGL {
         if (DSA) {
             nglNamedBufferData(array, byteSize, nativeAddress, usage);
         } else {
+            int tempVao = ensureElementArrayBinding(target);
+            int prev = glGetInteger(bufferBindingQuery(target));
             glBindBuffer(target, array);
             nglBufferData(target, byteSize, nativeAddress, usage);
-            glBindBuffer(target, 0);
+            glBindBuffer(target, prev);
+            releaseTempVao(tempVao);
         }
     }
 
@@ -64,9 +118,12 @@ final class OpenGL {
         if (DSA) {
             glNamedBufferData(array, buffer, usage);
         } else {
+            int tempVao = ensureElementArrayBinding(target);
+            int prev = glGetInteger(bufferBindingQuery(target));
             glBindBuffer(target, array);
             glBufferData(target, buffer, usage);
-            glBindBuffer(target, 0);
+            glBindBuffer(target, prev);
+            releaseTempVao(tempVao);
         }
     }
 
@@ -76,8 +133,67 @@ final class OpenGL {
         if (DSA) {
             nglNamedBufferSubData(vbo, byteOffset, byteSize, nativeAddress);
         } else {
+            int tempVao = ensureElementArrayBinding(target);
+            int prev = glGetInteger(bufferBindingQuery(target));
+            glBindBuffer(target, vbo);
             nglBufferSubData(target, byteOffset, byteSize, nativeAddress);
+            glBindBuffer(target, prev);
+            releaseTempVao(tempVao);
         }
+    }
+
+    private static int bufferBindingQuery(int target) {
+        return switch (target) {
+            case GL_ARRAY_BUFFER -> GL_ARRAY_BUFFER_BINDING;
+            case GL_ELEMENT_ARRAY_BUFFER -> GL_ELEMENT_ARRAY_BUFFER_BINDING;
+            case GL_UNIFORM_BUFFER -> GL_UNIFORM_BUFFER_BINDING;
+            case GL_SHADER_STORAGE_BUFFER -> GL_SHADER_STORAGE_BUFFER_BINDING;
+            case GL_PIXEL_PACK_BUFFER -> GL_PIXEL_PACK_BUFFER_BINDING;
+            case GL_PIXEL_UNPACK_BUFFER -> GL_PIXEL_UNPACK_BUFFER_BINDING;
+            case GL_COPY_READ_BUFFER -> GL_COPY_READ_BUFFER_BINDING;
+            case GL_COPY_WRITE_BUFFER -> GL_COPY_WRITE_BUFFER_BINDING;
+            case GL_DRAW_INDIRECT_BUFFER -> GL_DRAW_INDIRECT_BUFFER_BINDING;
+            case GL_DISPATCH_INDIRECT_BUFFER -> GL_DISPATCH_INDIRECT_BUFFER_BINDING;
+            case GL_ATOMIC_COUNTER_BUFFER -> GL_ATOMIC_COUNTER_BUFFER_BINDING;
+            case GL_TRANSFORM_FEEDBACK_BUFFER -> GL_TRANSFORM_FEEDBACK_BUFFER_BINDING;
+            case GL_TEXTURE_BUFFER -> GL_TEXTURE_BUFFER_BINDING;
+            case GL_QUERY_BUFFER -> GL_QUERY_BUFFER_BINDING;
+            case GL_PARAMETER_BUFFER -> GL_PARAMETER_BUFFER_BINDING;
+            default -> throw new IllegalArgumentException("Unsupported buffer target: 0x" + Integer.toHexString(target));
+        };
+    }
+
+    private static int ensureElementArrayBinding(int target) {
+        if (target != GL_ELEMENT_ARRAY_BUFFER || glGetInteger(GL_VERTEX_ARRAY_BINDING) != 0) {
+            return 0;
+        }
+        int vao = glGenVertexArrays();
+        glBindVertexArray(vao);
+        return vao;
+    }
+
+    private static void releaseTempVao(int vao) {
+        if (vao != 0) {
+            glBindVertexArray(0);
+            glDeleteVertexArrays(vao);
+        }
+    }
+
+    public static int createFramebuffers() {
+        if (DSA)
+            return glCreateFramebuffers();
+        return glGenFramebuffers();
+    }
+
+    public static void framebufferTexture2D(int fbo, int attachment, int texture) {
+        if (DSA) {
+            glNamedFramebufferTexture(fbo, attachment, texture, 0);
+            return;
+        }
+        int prev = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment, GL_TEXTURE_2D, texture, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev);
     }
 
     public static int createTextures(int target) {
@@ -117,9 +233,6 @@ final class OpenGL {
     }
 
     public static void bindBuffer(int target, int id) {
-        if (OpenGL.DSA) {
-            return;
-        }
         glBindBuffer(target, id);
     }
 
@@ -172,7 +285,7 @@ final class OpenGL {
     static final boolean CAN_USE_EXPLICIT_UNIFORM_LOCATIONS, CAN_USE_EXPLICIT_OUT_LOCATIONS;
 
     static final boolean GL_ARB_bindless_texture;
-    static final boolean DSA;
+    public static final boolean DSA;
 
     static {
         int[] iptr = new int[1];
@@ -198,7 +311,7 @@ final class OpenGL {
         //    Конечно, должен быть способ по железу отсеять совсем старьё...
 
         GL_ARB_bindless_texture            = render.bindlessTextures && caps.GL_ARB_bindless_texture;
-        DSA                                = render.dsa && VER >= 450 || caps.GL_ARB_direct_state_access;
+        DSA                                = render.dsa && (VER >= 450 || caps.GL_ARB_direct_state_access);
 
         CAN_USE_EXPLICIT_UNIFORM_LOCATIONS = VER >= 420 || GL_ARB_explicit_uniform_location;
         CAN_USE_EXPLICIT_OUT_LOCATIONS     = VER >= 420 || GL_ARB_separate_shader_objects;
@@ -209,14 +322,15 @@ final class OpenGL {
     }
 
     public static void bindTexture(int shaderId, int loc, short texId, int unit) {
+        int id = Short.toUnsignedInt(texId);
         if (GL_ARB_bindless_texture) {
-            if (DSA) glProgramUniformHandleui64ARB(shaderId, loc, BindlessBinding.handlesByTex[texId]);
-            else     glUniformHandleui64ARB(loc, BindlessBinding.handlesByTex[texId]);
+            if (DSA) glProgramUniformHandleui64ARB(shaderId, loc, BindlessBinding.handlesByTex[id]);
+            else     glUniformHandleui64ARB(loc, BindlessBinding.handlesByTex[id]);
         } else {
-            if (DSA) glBindTextureUnit(unit, texId);
+            if (DSA) glBindTextureUnit(unit, id);
             else {
                 glActiveTexture(GL_TEXTURE0 + unit);
-                GL11.glBindTexture(GL_TEXTURE_2D, texId);
+                GL11.glBindTexture(GL_TEXTURE_2D, id);
             }
             Uniform1i(shaderId, loc, unit);
         }

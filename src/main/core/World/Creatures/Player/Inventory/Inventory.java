@@ -2,6 +2,7 @@ package core.World.Creatures.Player.Inventory;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -9,14 +10,17 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Queue;
-import java.util.Random;
 import java.util.Set;
+import java.util.SplittableRandom;
+import java.util.random.RandomGenerator;
 
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.IntComparator;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
 import org.jetbrains.annotations.Nullable;
 
-import core.Global;
 import core.Time;
 import core.World.Creatures.Physics;
 import core.World.Creatures.Player.WorkbenchMenu.CraftNeeds;
@@ -35,10 +39,9 @@ import core.g2d.StackfulRender;
 import core.graphic.ShadowMap;
 import core.graphic.WorldDrawing;
 import core.math.Point2i;
-import core.math.TmpShapes;
 import core.math.Vector2d;
-import core.math.Vector2f;
 import core.util.Config;
+import core.util.FixedBitset;
 
 import static core.Global.*;
 import static core.World.WorldUtils.getDistanceToMouse;
@@ -48,6 +51,8 @@ import static org.lwjgl.glfw.GLFW.GLFW_KEY_TAB;
 import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_LEFT;
 import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_RIGHT;
 
+// TODO перетаскивание предметов должно учитывать коллизию с миром, т.е. никакого перетаскивания в блоки
+//  размер инвентаря фиксирован и новые предметы(>42) пропадут
 public class Inventory {
     public static boolean inventoryOpen = false;
 
@@ -76,7 +81,6 @@ public class Inventory {
     private static final int DROP_GRACE_TICKS = 15;
 
     private static int scrollOffset = 0;
-    private static boolean testFilled = false;
 
     private static final ArrayList<ItemStack> allItems = new ArrayList<>();
     private static final ArrayList<Point2i> allSlots = new ArrayList<>();
@@ -86,13 +90,17 @@ public class Inventory {
     private static final ArrayList<Point2i> targets = new ArrayList<>();
 
     private static final Map<String, Integer> pinned = new LinkedHashMap<>();
-    private static final Map<Integer, Integer> candidateByItem = new HashMap<>();
+    private static final Int2IntOpenHashMap candidateByItem = new Int2IntOpenHashMap();
     private static final Map<String, Point2i> relCell = new HashMap<>();
     private static int lastScroll = 0;
     private static long lastSig = 0;
     private static long lastStackSig = 0;
 
     private static final int[][] DIRS = {{0, 1}, {0, -1}, {1, 0}, {-1, 0}};
+
+    private static final int SEARCH_DIAMETER = SEARCH_RADIUS * 2 + 1;
+    private static final int[] bfsQueue = new int[SEARCH_DIAMETER * SEARCH_DIAMETER];
+    private static final long[] bfsVisited = FixedBitset.createBitSet(SEARCH_DIAMETER * SEARCH_DIAMETER);
 
     private static final float DRAG_START_DISTANCE = 10f;
     private static int dragIdx = -1;
@@ -153,7 +161,6 @@ public class Inventory {
 
     private static void open() {
         lastSig = 0;
-        fillTest();
         buildItems();
         if (!allItems.isEmpty()) {
             scrollOffset = ((scrollOffset % allItems.size()) + allItems.size()) % allItems.size();
@@ -162,25 +169,6 @@ public class Inventory {
         }
         calcCandidates();
         rebuildVisible();
-    }
-
-    //todo
-    //T O D O
-    //TODO
-    private static void fillTest() {
-        if (testFilled) {
-            return;
-        }
-        testFilled = true;
-        String[] ids = {
-                "stone", "dirt", "sand", "grass", "copper", "iron", "aluminum",
-                "trunk", "foliage", "smallStone", "stick", "stoneGear", "copperIngot",
-                "glass", "salt", "stoneDust", "copperWire", "glassLens", "aluminumPipe",
-                "simpleElectricMotor"
-        };
-        for (String id : ids) {
-            player.addItem(new ItemStack(content.itemById(id)));
-        }
     }
 
     private static void close() {
@@ -449,7 +437,7 @@ public class Inventory {
             } else if (anchor < 0 || anchor >= candidates.size() || usedCandidates.contains(anchor)) {
                 anchor = nearestFree(anchor, usedCandidates);
             }
-            candidateByItem.put(itemIdx, anchor);
+            candidateByItem.put((int)itemIdx, anchor);
             usedCandidates.add(anchor);
         }
 
@@ -495,8 +483,8 @@ public class Inventory {
             }
         }
 
-        ArrayList<Integer> sorted = new ArrayList<>(candidateByItem.keySet());
-        sorted.sort(Comparator.comparingInt(candidateByItem::get));
+        IntArrayList sorted = new IntArrayList(candidateByItem.keySet());
+        sorted.sort(IntComparator.comparing(candidateByItem::get));
         for (int itemIdx : sorted) {
             display.add(itemIdx);
             targets.add(candidates.get(candidateByItem.get(itemIdx)));
@@ -516,25 +504,25 @@ public class Inventory {
         if (freeCandidates.isEmpty()) {
             return;
         }
-        Set<String> usedKeys = new HashSet<>();
+        Set<Item> usedKeys = new HashSet<>();
         for (int itemIdx : candidateByItem.keySet()) {
-            usedKeys.add(allItems.get(itemIdx).item().key);
+            usedKeys.add(allItems.get(itemIdx).item());
         }
 
-        Set<String> relevantKeys = CraftNeeds.collectRelevantKeys(WorkbenchLogic.getSelectedItem());
-        for (String key : relevantKeys) {
-            if (freeCandidates.isEmpty() || usedKeys.contains(key)) {
+        for (Item relevantItem : CraftNeeds.collectRelevantKeys(WorkbenchLogic.getSelectedItem())) {
+            if (freeCandidates.isEmpty() || usedKeys.contains(relevantItem)) {
                 return;
             }
             for (int i = 0; i < allItems.size(); i++) {
-                if (candidateByItem.containsKey(i) || allItems.get(i).count() <= 0) {
+                ItemStack item = allItems.get(i);
+                if (candidateByItem.containsKey(i) || item.count() <= 0) {
                     continue;
                 }
-                if (allItems.get(i).item().key.equals(key)) {
+                if (item.item().equals(relevantItem)) {
                     int chosen = freeCandidates.removeFirst();
                     candidateByItem.put(i, chosen);
                     usedCandidates.add(chosen);
-                    usedKeys.add(key);
+                    usedKeys.add(relevantItem);
                     break;
                 }
             }
@@ -543,11 +531,11 @@ public class Inventory {
         ArrayList<Integer> uniqueRest = new ArrayList<>();
         ArrayList<Integer> dupRest = new ArrayList<>();
         for (int i = 0; i < allItems.size(); i++) {
-            if (candidateByItem.containsKey(i) || allItems.get(i).count() <= 0) {
+            ItemStack item = allItems.get(i);
+            if (candidateByItem.containsKey(i) || item.count() <= 0) {
                 continue;
             }
-            String key = allItems.get(i).item().key;
-            if (usedKeys.add(key)) {
+            if (usedKeys.add(item.item())) {
                 uniqueRest.add(i);
             } else {
                 dupRest.add(i);
@@ -558,7 +546,7 @@ public class Inventory {
 
         Item selected = WorkbenchLogic.getSelectedItem();
         long selectedHash = selected == null ? 0L : selected.key.hashCode();
-        Random rng = new Random(selectedHash * 31L + compactKeySeed());
+        RandomGenerator rng = new SplittableRandom(selectedHash * 31L + compactKeySeed());
 
         Collections.shuffle(uniqueRest, rng);
         Collections.shuffle(dupRest, rng);
@@ -596,6 +584,7 @@ public class Inventory {
         for (ItemStack stack : allItems) {
             if (stack != null && stack.count() > 0) {
                 //чудесатые буквы цифры
+                //ну ты жесть, Окиз
                 long h = stack.item().key.hashCode() * 0x9E3779B97F4A7C15L;
                 sum += h;
                 mix ^= Long.rotateLeft(h, 17);
@@ -942,48 +931,53 @@ public class Inventory {
         boolean compact = WorkbenchLogic.isOpen();
         int centerX = compact ? player.blockX() : player.blockX() + HORIZONTAL_OFFSET;
         int playerBY = player.blockY();
-        Set<Point2i> playerOccupied = occupiedBlocks();
 
-        Map<Point2i, Integer> pathDistances = new LinkedHashMap<>();
-        Queue<Point2i> queue = new ArrayDeque<>();
+        int originX = centerX - SEARCH_RADIUS;
+        int originY = playerBY - SEARCH_RADIUS;
+        int lxMin = Math.max(0, -originX);
+        int lxMax = Math.min(SEARCH_DIAMETER - 1, world.sizeX - 1 - originX);
+        int lyMin = Math.max(0, -originY);
+        int lyMax = Math.min(SEARCH_DIAMETER - 1, world.sizeY - 1 - originY);
 
-        Point2i start = new Point2i(centerX, playerBY);
-        queue.add(start);
-        pathDistances.put(start, 0);
+        Arrays.fill(bfsVisited, 0L);
+        int head = 0, tail = 0;
+        int startKey = SEARCH_RADIUS * SEARCH_DIAMETER + SEARCH_RADIUS;
+        bfsQueue[tail++] = startKey;
+        FixedBitset.setBit(bfsVisited, startKey);
 
-        while (!queue.isEmpty()) {
-            Point2i p = queue.poll();
-            int currentDist = pathDistances.get(p);
+        while (head < tail) {
+            int key = bfsQueue[head++];
+            int lx = key % SEARCH_DIAMETER;
+            int ly = key / SEARCH_DIAMETER;
 
             for (int[] dir : DIRS) {
-                int nx = p.x + dir[0];
-                int ny = p.y + dir[1];
-
-                if (nx < 0 || nx >= world.sizeX || ny < 0 || ny >= world.sizeY) {
+                int nlx = lx + dir[0];
+                int nly = ly + dir[1];
+                if (nlx < lxMin || nlx > lxMax || nly < lyMin || nly > lyMax) {
                     continue;
                 }
-                if (Math.abs(nx - centerX) > SEARCH_RADIUS || Math.abs(ny - playerBY) > SEARCH_RADIUS) {
+                int nkey = nly * SEARCH_DIAMETER + nlx;
+                if (FixedBitset.isSet(bfsVisited, nkey) || !isFree(originX + nlx, originY + nly)) {
                     continue;
                 }
-
-                Point2i np = new Point2i(nx, ny);
-
-                if (isFree(nx, ny) && !pathDistances.containsKey(np)) {
-                    pathDistances.put(np, currentDist + 1);
-                    queue.add(np);
-                }
+                FixedBitset.setBit(bfsVisited, nkey);
+                bfsQueue[tail++] = nkey;
             }
         }
 
         int fromBX = player.blockX();
-        int fromBY = player.blockY();
-        for (Point2i p : pathDistances.keySet()) {
-            if (playerOccupied.contains(p) || !lineOfSight(fromBX, fromBY, p.x, p.y)
-                    || Math.abs(p.x - fromBX) > MAX_PLACEMENT_HORIZONTAL
-                    || Math.abs(p.y - fromBY) > MAX_PLACEMENT_VERTICAL) {
+        int fromBY = playerBY;
+        for (int qi = 0; qi < tail; qi++) {
+            int key = bfsQueue[qi];
+            int x = originX + key % SEARCH_DIAMETER;
+            int y = originY + key / SEARCH_DIAMETER;
+            if ((x == fromBX && y == fromBY)
+                    || Math.abs(x - fromBX) > MAX_PLACEMENT_HORIZONTAL
+                    || Math.abs(y - fromBY) > MAX_PLACEMENT_VERTICAL
+                    || !lineOfSight(fromBX, fromBY, x, y)) {
                 continue;
             }
-            candidates.add(p);
+            candidates.add(new Point2i(x, y));
         }
 
         if (compact) {
@@ -1021,8 +1015,10 @@ public class Inventory {
             int startY = playerBY + START_Y_OFFSET;
 
             candidates.sort((a, b) -> {
-                int penaltyA = Math.max(0, Math.abs(a.x - centerX) - targetWidth / 2) + Math.max(0, (a.y >= startY ? (a.y - startY) : (startY - a.y) * 2) - targetHeight);
-                int penaltyB = Math.max(0, Math.abs(b.x - centerX) - targetWidth / 2) + Math.max(0, (b.y >= startY ? (b.y - startY) : (startY - b.y) * 2) - targetHeight);
+                int penaltyA = Math.max(0, Math.abs(a.x - centerX) - targetWidth / 2) +
+                               Math.max(0, (a.y >= startY ? (a.y - startY) : (startY - a.y) * 2) - targetHeight);
+                int penaltyB = Math.max(0, Math.abs(b.x - centerX) - targetWidth / 2) +
+                               Math.max(0, (b.y >= startY ? (b.y - startY) : (startY - b.y) * 2) - targetHeight);
 
                 if (penaltyA != penaltyB) {
                     return Integer.compare(penaltyA, penaltyB);
@@ -1033,10 +1029,6 @@ public class Inventory {
                 return Integer.compare(a.x, b.x);
             });
         }
-    }
-
-    private static Set<Point2i> occupiedBlocks() {
-        return Collections.singleton(new Point2i(player.blockX(), player.blockY()));
     }
 
     private static boolean isFree(int x, int y) {
@@ -1311,10 +1303,7 @@ public class Inventory {
         if (pinned.containsKey(key)) {
             pinned.remove(key);
         } else {
-            Integer candIdx = candidateByItem.get(itemIdx);
-            if (candIdx == null) {
-                candIdx = 0;
-            }
+            int candIdx = candidateByItem.get(itemIdx);
             pinned.put(key, candIdx);
         }
         reconcile();

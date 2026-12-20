@@ -11,7 +11,7 @@ public abstract class SphereParticle extends Particle {
     private static final int INSTANCE_FLOATS = 8;
 
     @Override
-    public void writeToInstance(FloatBuffer dst, int instanceIndex) {
+    public void writeTo(FloatBuffer dst, int instanceIndex) {
         int base = instanceIndex * INSTANCE_FLOATS;
         dst.put(base, pos.x);
         dst.put(base + 1, pos.y);

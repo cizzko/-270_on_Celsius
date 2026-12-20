@@ -41,4 +41,8 @@ public final class AirEffects {
     public static void unbind() {
         heatHazePost.unbind();
     }
+
+    public static void onReset() {
+        heatHazePost.reset();
+    }
 }

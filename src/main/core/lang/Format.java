@@ -7,13 +7,12 @@ import java.nio.file.Path;
 import java.util.Map;
 import java.util.TreeMap;
 
-public sealed interface Format permits JsonFormat, PropertiesFormat {
+public sealed interface Format permits JsonFormat {
     @SuppressWarnings("unused")
     @JsonCreator
     static Format of(String format) {
         return switch (format) {
             case "json" -> JsonFormat.INSTANCE;
-            case "properties" -> PropertiesFormat.INSTANCE;
             default -> throw new IllegalArgumentException("Unknown format: '" + format + "'");
         };
     }

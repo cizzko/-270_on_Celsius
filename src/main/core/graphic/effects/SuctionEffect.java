@@ -11,7 +11,6 @@ import core.g2d.Shaders;
 import core.graphic.GuiDrawing;
 import core.graphic.TexturePalette;
 import core.graphic.TexturePalette.EdgePoint;
-import core.graphic.effects.particle.GpuInstancedShader;
 import core.graphic.effects.particle.GpuParticleBuffer;
 import core.graphic.effects.particle.Particle;
 import core.graphic.effects.particle.ParticleType;
@@ -19,7 +18,7 @@ import core.graphic.effects.particle.SuctionParticle;
 import core.math.AABB;
 import core.math.TmpShapes;
 
-public final class SuctionEffect extends InstancedParticleEffect {
+public final class SuctionEffect extends InstancedParticleEffect<SuctionParticle> {
 
     public static final float RAMP_UP_DURATION = 1.2f;
     public static final float RAMP_DOWN_DURATION = 1.0f;
@@ -120,13 +119,13 @@ public final class SuctionEffect extends InstancedParticleEffect {
     }
 
     @Override
-    protected Particle createParticle() {
+    protected SuctionParticle createParticle() {
         return new SuctionParticle();
     }
 
     @Override
     protected ParticleType createType() {
-        return new ParticleType("suction", new GpuParticleBuffer(POOL_SIZE, ParticleType.SPHERE_FLOATS), new GpuInstancedShader(Shaders.particleQuad), POOL_SIZE);
+        return new ParticleType("suction", new GpuParticleBuffer(POOL_SIZE, ParticleType.SPHERE_FLOATS), Shaders.particleQuad, POOL_SIZE);
     }
 
     @Override
@@ -135,7 +134,7 @@ public final class SuctionEffect extends InstancedParticleEffect {
     }
 
     @Override
-    protected void initParticle(Particle p) {
+    protected void initParticle(SuctionParticle p) {
     }
 
     @Override
@@ -232,8 +231,8 @@ public final class SuctionEffect extends InstancedParticleEffect {
         int color;
         if (pt != null) {
             float jitter = (rnd.nextFloat() - 0.5f) / GuiDrawing.blockSize;
-            spawnX = cand.blockX() + pt.relX();
-            spawnY = cand.blockY() + pt.relY();
+            spawnX = cand.blockX() + pt.relXNorm() * edges.widthBlocks;
+            spawnY = cand.blockY() + pt.relYNorm() * edges.heightBlocks;
             color = pt.color();
             if (cand.face() == FACE_LEFT || cand.face() == FACE_RIGHT) {
                 spawnY += jitter;
@@ -326,8 +325,8 @@ public final class SuctionEffect extends InstancedParticleEffect {
                     continue;
                 }
 
-                TexturePalette.TextureEdges edges = (block.texture != null) ? TexturePalette.edges(block.texture) : null;
-                int fallbackColor = (block.texture != null) ? TexturePalette.get(block.texture) : TexturePalette.DEFAULT_COLOR;
+                TexturePalette.TextureEdges edges = TexturePalette.edges(block.texture);
+                int fallbackColor = TexturePalette.get(block.texture);
 
                 if (isAir(world, x - 1, y)) {
                     candidates.add(new Candidate(x, y, FACE_LEFT, edges, fallbackColor));

@@ -11,7 +11,9 @@ public class FutureUtil {
                     return future.get();
                 } catch (InterruptedException e) {
                     interrupted = true;
-                } catch (ExecutionException | CancellationException e) {
+                } catch (CancellationException e) {
+                    throw e;
+                } catch (ExecutionException e) {
                     uncheckedThrow(e.getCause());
                 }
             }

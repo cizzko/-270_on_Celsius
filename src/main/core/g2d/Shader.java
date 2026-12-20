@@ -7,6 +7,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.nio.IntBuffer;
+import java.util.HashMap;
 import java.util.Map;
 
 import org.lwjgl.system.MemoryStack;
@@ -18,9 +19,10 @@ import static org.lwjgl.opengl.GL46.*;
 public final class Shader implements Disposable {
     public static final int MAX_ID = 1 << 8;
 
-    public static final String META_EXT = ".meta.json";
-    public static final String VERT_EXT = ".vert";
-    public static final String FRAG_EXT = ".frag";
+    public static final String META_EXT    = ".meta.json";
+    public static final String VERT_EXT    = ".vert";
+    public static final String FRAG_EXT    = ".frag";
+    public static final String COMPUTE_EXT = ".glsl";
 
     private static final Logger log = LogManager.getLogger("Shader");
 
@@ -31,30 +33,53 @@ public final class Shader implements Disposable {
     final VertexFormat vertexFormat;
     final Map<String, Uniform> uniforms;
     final int tapeSize;
-    final short[] relocationTable;
 
-    Shader(int glHandle, byte id, String shaderName, VertexFormat vertexFormat, Map<String, Uniform> uniforms) {
+    static final byte HAS_u_texture       = 1 << 0;
+    static final byte HAS_u_logical_ratio = 1 << 1;
+    static final byte HAS_u_camera_pos    = 1 << 2;
+    final byte defaultCompatibilitySet;
+
+    final short[] uniformRelocationTable;
+
+    Shader(int glHandle, byte id, String shaderName, VertexFormat vertexFormat) {
         this.glHandle = glHandle;
         this.id = id;
         this.shaderName = shaderName;
         this.vertexFormat = vertexFormat;
-        this.uniforms = Map.copyOf(uniforms);
 
+        var uniformMap = new HashMap<String, Uniform>();
         int uniformCount = glGetProgrami(glHandle, GL_ACTIVE_UNIFORMS);
-
-        for (int i = 0; i < uniformCount; i++) {
-            String name = glGetActiveUniformName(glHandle, i);
-            var uni = uniforms.get(name);
-            if (uni == null) {
-                throw new IllegalArgumentException("No uniform with name: '" + name + "' present in meta.json");
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer sizeBuf = stack.mallocInt(1);
+            IntBuffer typeBuf = stack.mallocInt(1);
+            for (int i = 0; i < uniformCount; i++) {
+                String name = glGetActiveUniformName(glHandle, i);
+                sizeBuf.clear();
+                typeBuf.clear();
+                glGetActiveUniform(glHandle, i, sizeBuf, typeBuf);
+                int glType = typeBuf.get(0);
+                Uniform.Type type = switch (glType) {
+                    case GL_FLOAT -> Uniform.Type.FLOAT;
+                    case GL_INT, GL_BOOL, GL_UNSIGNED_INT -> Uniform.Type.INT;
+                    case GL_FLOAT_VEC2 -> Uniform.Type.VEC2F;
+                    case GL_FLOAT_MAT3 -> Uniform.Type.MATRIX3F;
+                    case GL_SAMPLER_2D -> Uniform.Type.TEXTURE2D;
+                    default -> {
+                        log.warn("Shader '{}': unknown GL uniform type 0x{} for '{}', assuming FLOAT",
+                                shaderName, Integer.toHexString(glType), name);
+                        // TODO лучше падать с исключением
+                        yield Uniform.Type.FLOAT;
+                    }
+                };
+                var uniform = new Uniform(type);
+                int location = glGetUniformLocation(glHandle, name);
+                uniform.location = MathUtil.toShortExact(location);
+                uniformMap.put(name, uniform);
             }
-            int location = glGetUniformLocation(glHandle, name);
-            uni.location = MathUtil.toShortExact(location);
         }
+        this.uniforms = Map.copyOf(uniformMap);
 
-        this.relocationTable = CAN_USE_EXPLICIT_UNIFORM_LOCATIONS
-                ? null
-                : UniformRelocations.computeTable(this);
+        this.uniformRelocationTable = CAN_USE_EXPLICIT_UNIFORM_LOCATIONS ? null : UniformRelocations.computeTable(this);
 
         int size = 0;
         for (var value : uniforms.values()) {
@@ -66,6 +91,11 @@ public final class Shader implements Disposable {
             }
         }
         tapeSize = size;
+
+        defaultCompatibilitySet = (byte)(
+                (uniforms.containsKey("u_texture") ? HAS_u_texture : 0) |
+                (uniforms.containsKey("u_logical_ratio") ? HAS_u_logical_ratio : 0) |
+                (uniforms.containsKey("u_camera_pos") ? HAS_u_camera_pos : 0));
     }
 
     public byte id() { return id; }
@@ -84,12 +114,12 @@ public final class Shader implements Disposable {
         if (CAN_USE_EXPLICIT_UNIFORM_LOCATIONS) {
             return location;
         }
-        return Short.toUnsignedInt(relocationTable[location]);
+        return uniformRelocationTable[location];
     }
 
     public static Shader load(String name,
                               core.g2d.GLSLPreprocessor.PipelineResult pipelineResult,
-                              VertexFormat vertexFormat, Map<String, Uniform> uniforms) {
+                              VertexFormat vertexFormat) {
         if (log.isTraceEnabled()) {
             log.trace("['{}'] Vertex shader", name);
             System.out.println(pipelineResult.modifiedVertexSource());
@@ -115,7 +145,7 @@ public final class Shader implements Disposable {
         glDeleteShader(fragmentShader);
 
         vertexFormat = ResourceCache.intern(vertexFormat);
-        var shader = new Shader(program, (byte)program, name, vertexFormat, uniforms);
+        var shader = new Shader(program, (byte)program, name, vertexFormat);
         ResourceCache.shadersById[program] = shader;
 
         glFlush();
@@ -125,10 +155,7 @@ public final class Shader implements Disposable {
     private static int compileShader(int type, String source) {
         int id = glCreateShader(type);
         if (id == 0) {
-            log.error("Failed to compile shader program:");
-            System.err.println(source);
-            System.exit(1);
-            return 0; // error
+            throw new ShaderCompilationException("glCreateShader(0x" + Integer.toHexString(type) + ") failed");
         }
         glShaderSource(id, source);
         glCompileShader(id);
@@ -144,12 +171,18 @@ public final class Shader implements Disposable {
                 case GL_COMPUTE_SHADER -> "compute";
                 default -> "unnamed(0x" + Integer.toHexString(type) + ")";
             };
-            throw new IllegalArgumentException("Failed to compile " + typeStr + " shader:\n" + log);
+            throw new ShaderCompilationException("Failed to compile " + typeStr + " shader:\n" + log);
         }
         return id;
     }
 
     public static Shader loadCompute(String name, String computeSource) {
+        computeSource = GLSLPreprocessor.processComputeUniformLocations(name, computeSource);
+        if (log.isTraceEnabled()) {
+            log.trace("['{}'] Compute shader", name);
+            System.out.println(computeSource);
+        }
+
         int computeShader = compileShader(GL_COMPUTE_SHADER, computeSource);
 
         int program = glCreateProgram();
@@ -159,47 +192,21 @@ public final class Shader implements Disposable {
         int status = glGetProgrami(program, GL_LINK_STATUS);
         if (status != GL_TRUE) {
             String log = glGetProgramInfoLog(program);
-            throw new IllegalArgumentException("Failed to link compute shader '" + name + "':\n" + log);
+            throw new ShaderCompilationException("Failed to link compute shader '" + name + "':\n" + log);
         }
         glDeleteShader(computeShader);
 
-        Map<String, Uniform> uniformMap = new java.util.HashMap<>();
-        int uniformCount = glGetProgrami(program, GL_ACTIVE_UNIFORMS);
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            IntBuffer sizeBuf = stack.mallocInt(1);
-            IntBuffer typeBuf = stack.mallocInt(1);
-            for (int i = 0; i < uniformCount; i++) {
-                String uname = glGetActiveUniformName(program, i);
-                sizeBuf.clear();
-                typeBuf.clear();
-                glGetActiveUniform(program, i, sizeBuf, typeBuf);
-                int glType = typeBuf.get(0);
-                Uniform.Type type = switch (glType) {
-                    case GL_FLOAT -> Uniform.Type.FLOAT;
-                    case GL_INT, GL_BOOL, GL_UNSIGNED_INT -> Uniform.Type.INT;
-                    case GL_FLOAT_VEC2 -> Uniform.Type.VEC2F;
-                    case GL_FLOAT_MAT3 -> Uniform.Type.MATRIX3F;
-                    case GL_SAMPLER_2D -> Uniform.Type.TEXTURE2D;
-                    default -> {
-                        log.warn("Compute shader '{}': unknown GL uniform type 0x{} for '{}', assuming FLOAT",
-                        name, Integer.toHexString(glType), uname);
-
-                        yield Uniform.Type.FLOAT;
-                    }
-                };
-                Uniform u = new Uniform(type);
-                int location = glGetUniformLocation(program, uname);
-
-                u.location = MathUtil.toShortExact(location);
-                uniformMap.put(uname, u);
-            }
-        }
-
-        Shader shader = new Shader(program, (byte) program, name, null, uniformMap);
+        Shader shader = new Shader(program, (byte) program, name, null);
         ResourceCache.shadersById[program] = shader;
 
         glFlush();
         return shader;
+    }
+
+    public static final class ShaderCompilationException extends RuntimeException {
+        public ShaderCompilationException(String message) {
+            super(message);
+        }
     }
 
     public void use() {
@@ -224,7 +231,6 @@ public final class Shader implements Disposable {
     }
 
     public static final class Uniform {
-
         private final Type type;
 
         private short location;
@@ -233,7 +239,7 @@ public final class Shader implements Disposable {
             this.type = type;
         }
 
-        public Type type()    { return type; }
+        public Type type()      { return type; }
         public short location() { return location; }
 
         @Override
@@ -253,36 +259,8 @@ public final class Shader implements Disposable {
         }
     }
 
-    public void setUniformFloat(String name, float value) {
-        var u = uniforms.get(name);
-        if (u == null) return;
-        glUniform1f(u.location, value);
-    }
-
-    public void setUniformInt(String name, int value) {
-        var u = uniforms.get(name);
-        if (u == null) return;
-        glUniform1i(u.location, value);
-    }
-
-    public void setUniformVec2f(String name, float x, float y) {
-        var u = uniforms.get(name);
-        if (u == null) return;
-        glUniform2f(u.location, x, y);
-    }
-
-    public void setUniformMat3(String name,
-                               float m00, float m01, float m02,
-                               float m10, float m11, float m12,
-                               float m20, float m21, float m22) {
-        var u = uniforms.get(name);
-        if (u == null) return;
-        glUniformMatrix3fv((int) u.location, false, new float[]{m00,m01,m02,m10,m11,m12,m20,m21,m22});
-    }
-
-    public void setUniformTexture2d(String name, short texId, int bindSlot) {
-        var u = uniforms.get(name);
-        if (u == null) return;
-        OpenGL.bindTexture(glHandle, u.location, texId, bindSlot);
-    }
+    public void setUniformFloat(int location, float value) { OpenGL.Uniform1f(glHandle, location, value); }
+    public void setUniformInt(int location, int value) { OpenGL.Uniform1i(glHandle, location, value); }
+    public void setUniformVec2f(int location, float x, float y) { OpenGL.Uniform2f(glHandle, location, x, y); }
+    public void setUniformTexture2d(int location, short texId, int bindSlot) { OpenGL.bindTexture(glHandle, location, texId, bindSlot); }
 }

@@ -2,10 +2,9 @@ package core.g2d;
 
 import java.util.Arrays;
 
-public final class RadixSort {
+final class RadixSort {
     private RadixSort() {
     }
-
 
     private static final int BITS  = 64;
     private static final int SHIFT = 16; // index
@@ -15,7 +14,7 @@ public final class RadixSort {
 
     private static final int[] radixCounts = new int[SIZE];
 
-    public static void sort(long[] items, long[] tmp, int count) {
+    static void sort(long[] items, long[] tmp, int count) {
         if (count < 2) return;
 
         final int[] counts = radixCounts;
@@ -59,5 +58,4 @@ public final class RadixSort {
             dest[destIdx] = sortKey;
         }
     }
-
 }

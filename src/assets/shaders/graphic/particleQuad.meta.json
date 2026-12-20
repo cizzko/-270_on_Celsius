@@ -1,0 +1,58 @@
+{
+  "attributes": {
+    "a_quad": {
+      "size": 2,
+      "type": "FLOAT",
+      "format": "DIRECT"
+    },
+    "a_pos": {
+      "size": 2,
+      "type": "FLOAT",
+      "format": "DIRECT",
+      "divisor": 1,
+      "stream": 1
+    },
+    "a_size": {
+      "size": 1,
+      "type": "FLOAT",
+      "format": "DIRECT",
+      "divisor": 1,
+      "stream": 1
+    },
+    "a_alpha": {
+      "size": 1,
+      "type": "FLOAT",
+      "format": "DIRECT",
+      "divisor": 1,
+      "stream": 1
+    },
+    "a_angle": {
+      "size": 1,
+      "type": "FLOAT",
+      "format": "DIRECT",
+      "divisor": 1,
+      "stream": 1
+    },
+    "a_pulse": {
+      "size": 1,
+      "type": "FLOAT",
+      "format": "DIRECT",
+      "divisor": 1,
+      "stream": 1
+    },
+    "a_texIndex": {
+      "size": 1,
+      "type": "FLOAT",
+      "format": "DIRECT",
+      "divisor": 1,
+      "stream": 1
+    },
+    "a_color": {
+      "size": 1,
+      "type": "FLOAT",
+      "format": "DIRECT",
+      "divisor": 1,
+      "stream": 1
+    }
+  }
+}

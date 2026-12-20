@@ -126,15 +126,15 @@ public final class ShadowMap {
         viewport.floorToBlock();
         viewport.clampToWorldMargin(MARGIN);
 
-        minX = viewport.blockMinX();
-        minY = viewport.blockMinY();
-        maxX = viewport.blockMaxX();
-        maxY = viewport.blockMaxY();
+        minX = (short) viewport.minX;
+        minY = (short) viewport.minY;
+        maxX = (short) viewport.maxX;
+        maxY = (short) viewport.maxY;
 
         int newRows = maxY - minY + 1;
         int newCols = maxX - minX + 1;
 
-        if (newRows * newCols != rows * cols) {
+        if (newRows != rows || newCols != cols) {
             rows = newRows;
             cols = newCols;
             light = new byte[rows * cols];
@@ -200,8 +200,24 @@ public final class ShadowMap {
         }
     }
 
-    //todo вылет когда касаешься нижней границы карты
+    private static boolean isReady() {
+        return light != null && cols > 0 && rows > 0
+                && minX <= maxX && minY <= maxY
+                && cols == maxX - minX + 1 && rows == maxY - minY + 1
+                && light.length >= cols * rows;
+    }
+
+    private static float lightAtClamped(int x, int y) {
+        int cx = Math.clamp(x, (int) minX, (int) maxX);
+        int cy = Math.clamp(y, (int) minY, (int) maxY);
+        return from_byte(light[pos2index(cx, cy)]);
+    }
+
     public static Color getEntityColorTo(double x, double y, float width, float height, Color out) {
+        if (!isReady()) {
+            out.set(Color.WHITE);
+            return out;
+        }
         double cx = x + width / 2.0;
 
         int x0 = toBlock(cx);
@@ -213,10 +229,10 @@ public final class ShadowMap {
         float tX = toOffset(cx);
         float tY = toOffset(y);
 
-        float s00 = from_byte(light[pos2index(x0, y0)]); // Bottom-Left
-        float s10 = from_byte(light[pos2index(x1, y0)]); // Bottom-Right
-        float s01 = from_byte(light[pos2index(x0, y1)]); // Top-Left
-        float s11 = from_byte(light[pos2index(x1, y1)]); // Top-Right
+        float s00 = lightAtClamped(x0, y0); // Bottom-Left
+        float s10 = lightAtClamped(x1, y0); // Bottom-Right
+        float s01 = lightAtClamped(x0, y1); // Top-Left
+        float s11 = lightAtClamped(x1, y1); // Top-Right
 
         float lightBottom = lerp(s00, s10, tX);
         float lightTop    = lerp(s01, s11, tX);
@@ -533,7 +549,7 @@ public final class ShadowMap {
     }
 
     public static Color getColorTo(int x, int y, Color out) {
-        if (x < minX || x > maxX || y < minY || y > maxY) {
+        if (!isReady() || !inBounds(x, y)) {
             out.set(Color.WHITE);
             return out;
         }
@@ -544,7 +560,7 @@ public final class ShadowMap {
     }
 
     public static Color rawColorTo(int x, int y, Color out) {
-        if (x < minX || x > maxX || y < minY || y > maxY) {
+        if (!isReady() || !inBounds(x, y)) {
             out.set(Color.WHITE);
             return out;
         }

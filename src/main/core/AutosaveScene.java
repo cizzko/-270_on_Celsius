@@ -172,7 +172,7 @@ public final class AutosaveScene {
                     boolean holdDone = (time - holdStartTime) >= HOLD_DELAY * Time.ONE_SECOND;
                     if (holdDone) {
                         long elapsedMs = (System.nanoTime() - saveStartNanos) / 1_000_000;
-                        Application.log.info("Autosave write: " + elapsedMs + " ms");
+                        Application.log.info("Autosave write: {} ms", elapsedMs);
                         AirEffects.suction.stop();
                         stage = Stage.WAIT_TAIL;
                         waitTailStartTime = time;

@@ -327,10 +327,10 @@ public final class WorldDrawing {
             viewport.floorToBlock();
             viewport.clampToWorldMargin(MARGIN);
 
-            minX = viewport.blockMinX();
-            minY = viewport.blockMinY();
-            maxX = viewport.blockMaxX();
-            maxY = viewport.blockMaxY();
+            minX = (short) viewport.minX;
+            minY = (short) viewport.minY;
+            maxX = (short) viewport.maxX;
+            maxY = (short) viewport.maxY;
 
             //todo бубубубебебе
             TemperatureMap.syncViewport(minX, minY, maxX - minX + 1, maxY - minY + 1);

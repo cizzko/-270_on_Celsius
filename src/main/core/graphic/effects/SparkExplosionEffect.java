@@ -3,13 +3,12 @@ package core.graphic.effects;
 import java.util.concurrent.ThreadLocalRandom;
 
 import core.g2d.Shaders;
-import core.graphic.effects.particle.GpuInstancedShader;
 import core.graphic.effects.particle.GpuParticleBuffer;
 import core.graphic.effects.particle.Particle;
 import core.graphic.effects.particle.ParticleType;
 import core.graphic.effects.particle.SparkParticle;
 
-public final class SparkExplosionEffect extends ExplosionEffect {
+public final class SparkExplosionEffect extends ExplosionEffect<SparkParticle> {
 
     public static final int POOL_SIZE = 256;
     public static final int SPARKS_COUNT = 110;
@@ -20,11 +19,11 @@ public final class SparkExplosionEffect extends ExplosionEffect {
 
     @Override
     protected ParticleType createType() {
-        return new ParticleType("sparkExplosion", new GpuParticleBuffer(POOL_SIZE, ParticleType.SPHERE_FLOATS), new GpuInstancedShader(Shaders.particleQuad), POOL_SIZE);
+        return new ParticleType("sparkExplosion", new GpuParticleBuffer(POOL_SIZE, ParticleType.SPHERE_FLOATS), Shaders.particleQuad, POOL_SIZE);
     }
 
     @Override
-    protected Particle createParticle() {
+    protected SparkParticle createParticle() {
         return new SparkParticle();
     }
 
@@ -34,7 +33,7 @@ public final class SparkExplosionEffect extends ExplosionEffect {
     }
 
     @Override
-    protected void initParticle(Particle p) {
+    protected void initParticle(SparkParticle p) {
     }
 
     @Override

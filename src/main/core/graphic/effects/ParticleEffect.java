@@ -6,7 +6,7 @@ import core.graphic.effects.particle.Particle;
 
 import java.util.Arrays;
 
-public abstract class ParticleEffect extends Effect {
+public abstract class ParticleEffect<ParticleType extends Particle> extends Effect {
 
     public static final float LOD_RADIUS = 50f;
     public static final int LOD_CHECK_INTERVAL = 8;
@@ -20,14 +20,15 @@ public abstract class ParticleEffect extends Effect {
         this.pool = new Particle[maxParticles];
     }
 
-    protected abstract Particle createParticle();
+    protected abstract ParticleType createParticle();
 
     protected abstract boolean shouldSpawn(float dt);
 
-    protected abstract void initParticle(Particle p);
+    protected abstract void initParticle(ParticleType p);
 
     protected void spawn() {
-        Particle p = pool[cursor];
+        @SuppressWarnings("unchecked")
+        var p = (ParticleType) pool[cursor];
         if (p == null) {
             p = createParticle();
             pool[cursor] = p;

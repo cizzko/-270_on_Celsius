@@ -1,5 +1,7 @@
 package core.util;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
 
 // Адаптированный java.util.BitSet
@@ -9,6 +11,9 @@ public class FixedBitset {
 
     private static final int ADDRESS_BITS_PER_WORD = 6;
     private static final int BITS_PER_WORD = 1 << ADDRESS_BITS_PER_WORD;
+
+    private static final VarHandle LONG_ARRAY_ELEMENT = MethodHandles.arrayElementVarHandle(long[].class)
+            .withInvokeExactBehavior();
 
     private static int wordIndex(int bitIndex) {
         return bitIndex >> ADDRESS_BITS_PER_WORD;
@@ -48,6 +53,12 @@ public class FixedBitset {
         int idx = wordIndex(i);
         Objects.checkIndex(idx, bits.length);
         bits[idx] |= 1L << i;
+    }
+
+    public static void setBitAtomic(long[] bits, int i) {
+        int idx = wordIndex(i);
+        Objects.checkIndex(idx, bits.length);
+        long _ = (long)LONG_ARRAY_ELEMENT.getAndBitwiseOr(bits, idx, 1L << i);
     }
 
     public static void unsetBit(long[] bits, int i) {

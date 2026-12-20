@@ -2,14 +2,14 @@ package core.graphic.effects;
 
 import java.nio.FloatBuffer;
 
+import core.g2d.Shader;
+import core.gen.Uniforms;
+import core.util.TypeUtil;
 import org.lwjgl.BufferUtils;
 
 import core.Application;
 import core.Global;
 import core.Time;
-import core.g2d.VertexAttribute;
-import core.g2d.VertexFormat;
-import core.graphic.effects.particle.GpuInstancedShader;
 import core.graphic.effects.particle.Particle;
 import core.graphic.effects.particle.ParticleType;
 
@@ -22,7 +22,7 @@ import static org.lwjgl.opengl.GL46.glDisable;
 import static org.lwjgl.opengl.GL46.glEnable;
 import static org.lwjgl.opengl.GL46.glIsEnabled;
 
-public abstract class InstancedParticleEffect extends ParticleEffect {
+public abstract class InstancedParticleEffect<PT extends Particle> extends ParticleEffect<PT> {
 
     private final FloatBuffer cpuData;
     private final FloatBuffer gpuData;
@@ -31,7 +31,6 @@ public abstract class InstancedParticleEffect extends ParticleEffect {
     private volatile int publishedCount;
     private volatile ParticleType type;
     private volatile boolean gpuFailed;
-    private boolean gpuFailedLogged;
     private float elapsed;
 
     protected InstancedParticleEffect(int maxParticles) {
@@ -43,18 +42,6 @@ public abstract class InstancedParticleEffect extends ParticleEffect {
     }
 
     protected abstract ParticleType createType();
-
-    private static VertexFormat instanceFormat() {
-        VertexAttribute.Type f = VertexAttribute.Type.FLOAT;
-        return VertexFormat.of(
-                VertexAttribute.create(2, f, VertexAttribute.Format.DIRECT_FLOAT),
-                VertexAttribute.create(1, f, VertexAttribute.Format.DIRECT_FLOAT),
-                VertexAttribute.create(1, f, VertexAttribute.Format.DIRECT_FLOAT),
-                VertexAttribute.create(1, f, VertexAttribute.Format.DIRECT_FLOAT),
-                VertexAttribute.create(1, f, VertexAttribute.Format.DIRECT_FLOAT),
-                VertexAttribute.create(1, f, VertexAttribute.Format.DIRECT_FLOAT),
-                VertexAttribute.create(1, f, VertexAttribute.Format.DIRECT_FLOAT));
-    }
 
     @Override
     public void update(float dt) {
@@ -75,7 +62,7 @@ public abstract class InstancedParticleEffect extends ParticleEffect {
         cpuData.clear();
         for (Particle p : pool) {
             if (p != null && p.alive) {
-                p.writeToInstance(cpuData, n);
+                p.writeTo(cpuData, n);
                 n++;
             }
         }
@@ -104,7 +91,7 @@ public abstract class InstancedParticleEffect extends ParticleEffect {
                 t = type;
                 if (t == null) {
                     t = createType();
-                    t.buffer.setupInstanceAttribs(instanceFormat());
+                    t.buffer.setupInstanceAttribs(t.shader.vertexFormat());
                     type = t;
                 }
             }
@@ -118,30 +105,22 @@ public abstract class InstancedParticleEffect extends ParticleEffect {
             gpuData.position(0);
             t.buffer.uploadInstances(gpuData, n);
 
-            GpuInstancedShader sh = t.shader;
+            Shader sh = t.shader;
             sh.use();
-            sh.setLogicalRatio(camera.projectionScale.x, camera.projectionScale.y);
-            sh.setCameraPos((float) camera.position.x, (float) camera.position.y);
-            sh.setTime(elapsed);
+            sh.setUniformVec2f(Uniforms.ParticleQuadShader.u_logical_ratio, camera.projectionScale.x, camera.projectionScale.y);
+            sh.setUniformVec2f(Uniforms.ParticleQuadShader.u_camera_pos, (float) camera.position.x, (float) camera.position.y);
+            sh.setUniformFloat(Uniforms.ParticleQuadShader.u_time, elapsed);
 
             boolean blendOn = glIsEnabled(GL_BLEND);
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            t.buffer.draw(sh.shader(), n);
+            t.buffer.draw(n);
             if (!blendOn) {
                 glDisable(GL_BLEND);
             }
         } catch (Exception e) {
-            failGpu("Particle draw failed: " + getClass().getSimpleName(), e);
+            gpuFailed = true;
+            Application.log.error("Particle draw failed: {}", TypeUtil.canonicalNameOrParent(getClass()), e);
         }
-    }
-
-    private void failGpu(String message, Throwable t) {
-        gpuFailed = true;
-        if (gpuFailedLogged) {
-            return;
-        }
-        gpuFailedLogged = true;
-        Application.log.error(message, t);
     }
 }

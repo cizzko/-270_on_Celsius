@@ -6,6 +6,7 @@ import core.Time;
 import core.UIScene;
 import core.World.TemperatureMap;
 import core.World.Weather.Sun;
+import core.content.ItemStack;
 import core.content.blocks.Block;
 import core.content.blocks.data.TileData;
 import core.content.entity.LivingEntity;
@@ -32,13 +33,13 @@ import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.Locale;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 
 import static core.Application.log;
 import static core.Global.*;
 import static core.WorldCoordinates.*;
 import static core.content.ItemStack.itemStack;
-import static core.content.entity.comp.DrawComponent.GAP;
 import static core.graphic.Color.*;
 import static core.graphic.GuiDrawing.drawTextUncached;
 import static org.lwjgl.glfw.GLFW.*;
@@ -54,6 +55,7 @@ public class Debug {
     // Включается по нажатию F3 английской
     public static boolean debugMesh = false;
     public static boolean frameHistogram = false;
+    public static boolean physBorders = false;
 
     public static final boolean hardBoundsCheck = false;
 
@@ -135,7 +137,7 @@ public class Debug {
                    " Shadow: " + ShadowMap.getColorTo(mouseBlockPos.x, mouseBlockPos.y, TmpShapes.c1) +
                     " Temp: " + TemperatureMap.getTempCell(mouseBlockPos.x, Math.max(0, mouseBlockPos.y));
         });
-        setDebugValue(GameState.PLAYING, () -> "TempMap FPS: " + TemperatureMap.fps);
+        setDebugValue(GameState.PLAYING, () -> "TempMap TPS: " + TemperatureMap.tickRate);
 
         setDebugValue(GameState.PLAYING, () -> "PlayerTemp: " + player.getCurrentTemp() +
                 ", around: " + TemperatureMap.getTempCell(player.blockX(), player.blockY(), player.heatRadius()));
@@ -147,7 +149,7 @@ public class Debug {
 
 
     public static void drawDebugBorders() {
-        if (debugLevel < 2) {
+        if (!physBorders || debugLevel < 2) {
             return;
         }
 
@@ -162,19 +164,10 @@ public class Debug {
     }
 
     public static void giveItems() {
-        final int n = 900;
-
-        player.addItem(itemStack(content.itemById("blockDeleter"), Item.DEFAULT_MAX_STACK_SIZE));
-        player.addItem(itemStack(content.itemById("aluminum"), n));
-        player.addItem(itemStack(content.itemById("chest"), n));
-        player.addItem(itemStack(content.itemById("stick"), n));
-        player.addItem(itemStack(content.itemById("redHammer"), n));
-        player.addItem(itemStack(content.itemById("grass"), n));
-        player.addItem(itemStack(content.itemById("workbenchSmall"), n));
-        player.addItem(itemStack(content.itemById("workbenchMedium"), n));
-        player.addItem(itemStack(content.itemById("smallStone"), n));
-        player.addItem(itemStack(content.itemById("stoneOven"), n));
-        player.addItem(itemStack(content.itemById("simpleHeatInsulator"), n));
+        String[] ids = {"stone", "dirt", "sand", "grass", "copper", "iron", "aluminum", "trunk", "foliage", "smallStone", "stick", "stoneGear", "copperIngot", "glass", "salt", "stoneDust", "copperWire", "glassLens", "aluminumPipe", "simpleElectricMotor", "blockDeleter", "aluminum", "chest", "stick", "redHammer", "grass", "workbenchSmall", "workbenchMedium", "smallStone", "stoneOven", "simpleHeatInsulator"};
+        for (String id : ids) {
+            player.addItem(new ItemStack(content.itemById(id), ThreadLocalRandom.current().nextInt(1, 100)));
+        }
     }
 
     interface PixelOperator {
@@ -361,23 +354,15 @@ public class Debug {
             }
             { // Блоки которые считаются за пол. Черная обводка
 
-                hitbox.maxY = hitbox.minY;
-                hitbox.minY -= GAP;
-                hitbox.maxX -= GAP;
-                hitbox.minX += GAP;
-
                 short minX = hitbox.blockMinX();
                 short maxX = hitbox.blockMaxX();
-                short minY = hitbox.blockMinY();
-                short maxY = hitbox.blockMaxY();
+                short footY = toBlock(hitbox.minY - FLOOR_EPS);
 
-                for (short y = minY; y <= maxY; y++) {
-                    for (short x = minX; x <= maxX; x++) {
-                        var block = world.getBlock(x, y);
-                        if (block == null) continue;
-                        if (block.type == Block.Type.SOLID) {
-                            Fill.rectangleBorder(x, y, block.tileCountX, block.tileCountY, black);
-                        }
+                for (short x = minX; x <= maxX; x++) {
+                    var block = world.getBlock(x, footY);
+                    if (block == null) continue;
+                    if (block.type == Block.Type.SOLID) {
+                        Fill.rectangleBorder(x, footY, block.tileCountX, block.tileCountY, black);
                     }
                 }
             }

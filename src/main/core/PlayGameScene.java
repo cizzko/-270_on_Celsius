@@ -8,10 +8,9 @@ import core.World.Creatures.Player.WorkbenchMenu.WorkbenchLogic;
 import core.World.TemperatureMap;
 import core.World.Weather.Sun;
 import core.World.WorldGenerator.Background;
-import core.WorldPart;
 import core.g2d.Shaders;
 import core.g2d.StackfulRender;
-import core.g2d.UniformBuffer.Uniform;
+import core.gen.Uniforms;
 import core.graphic.GuiDrawing;
 import core.graphic.WorldDrawing;
 import core.graphic.effects.AirEffects;
@@ -106,6 +105,7 @@ public final class PlayGameScene extends GameScene {
         try {
             if (autosave.running()) {
                 autosave.update();
+                AirEffects.update(Time.delta);
                 return;
             }
             AutoSaveController.update();
@@ -122,6 +122,7 @@ public final class PlayGameScene extends GameScene {
         }
         world.update();
         Inventory.updateBlocksPreview();
+        AirEffects.update(Time.delta);
     }
 
     @Override
@@ -141,7 +142,7 @@ public final class PlayGameScene extends GameScene {
             state.shader = worldShader;
             var uniformBuffer = StackfulRender.uniformBuffer();
             var ublock = uniformBuffer.allocate(worldShader);
-            ublock.push(Uniform.of("u_logical_ratio", Global.camera.projectionScale));
+            ublock.pushVec2f(Uniforms.WorldShader.u_logical_ratio, Global.camera.projectionScale);
             uniformBuffer.push(ublock);
 
             state.uniformBlock(ublock);
@@ -178,6 +179,6 @@ public final class PlayGameScene extends GameScene {
         entityPool.clear();
         WorldDrawing.resetState();
         TemperatureMap.stop();
-        AirEffects.heatHazePost.reset();
+        AirEffects.onReset();
     }
 }

@@ -1,6 +1,8 @@
 package core.graphic.effects;
 
-public abstract class ExplosionEffect extends InstancedParticleEffect {
+import core.graphic.effects.particle.Particle;
+
+public abstract class ExplosionEffect<PT extends Particle> extends InstancedParticleEffect<PT> {
 
     protected ExplosionEffect(int maxParticles) {
         super(maxParticles);

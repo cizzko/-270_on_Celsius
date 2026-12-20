@@ -6,6 +6,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
+import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
 import org.jetbrains.annotations.Nullable;
@@ -22,16 +23,15 @@ public final class CraftNeeds {
     private CraftNeeds() {
     }
 
-    public static Map<String, Integer> countPlayerItems() {
-        Map<String, Integer> counts = new HashMap<>();
+    public static Object2IntOpenHashMap<Item> countPlayerItems() {
+        var counts = new Object2IntOpenHashMap<Item>();
         if (player == null) {
             return counts;
         }
-        ObjectArrayList<ObjectArrayList<ItemStack>> items = player.items();
-        for (ObjectArrayList<ItemStack> line : items) {
+        for (ObjectArrayList<ItemStack> line : player.items()) {
             for (ItemStack stack : line) {
                 if (stack != null && stack.count() > 0) {
-                    counts.merge(stack.item().key, stack.count(), Integer::sum);
+                    counts.addTo(stack.item(), stack.count());
                 }
             }
         }
@@ -43,8 +43,7 @@ public final class CraftNeeds {
             return 0;
         }
         int total = 0;
-        ObjectArrayList<ObjectArrayList<ItemStack>> items = player.items();
-        for (ObjectArrayList<ItemStack> line : items) {
+        for (ObjectArrayList<ItemStack> line : player.items()) {
             for (ItemStack stack : line) {
                 if (stack != null && stack.count() > 0 && stack.item().equals(item)) {
                     total += stack.count();
@@ -61,12 +60,12 @@ public final class CraftNeeds {
         if (target.requirements == null || target.requirements.length == 0) {
             return true;
         }
-        Map<String, Integer> counts = countPlayerItems();
+        Map<Item, Integer> counts = countPlayerItems();
         for (ItemStack req : target.requirements) {
             if (req == null) {
                 continue;
             }
-            int have = counts.getOrDefault(req.item().key, 0);
+            int have = counts.getOrDefault(req.item(), 0);
             if (have < req.count()) {
                 return false;
             }
@@ -99,21 +98,21 @@ public final class CraftNeeds {
         }
     }
 
-    public static Set<String> collectRelevantKeys(@Nullable Item target) {
-        LinkedHashSet<String> result = new LinkedHashSet<>();
+    public static Set<Item> collectRelevantKeys(@Nullable Item target) {
+        LinkedHashSet<Item> result = new LinkedHashSet<>();
         if (target == null || target.requirements == null || target.requirements.length == 0 || player == null) {
             return result;
         }
-        Map<String, Integer> counts = countPlayerItems();
-        Set<String> visited = new HashSet<>();
-        visited.add(target.key);
+        Map<Item, Integer> counts = countPlayerItems();
+        Set<Item> visited = new HashSet<>();
+        visited.add(target);
 
         for (ItemStack req : target.requirements) {
             if (req == null) {
                 continue;
             }
             Item reqItem = req.item();
-            int have = counts.getOrDefault(reqItem.key, 0);
+            int have = counts.getOrDefault(reqItem, 0);
             if (have < req.count()) {
                 collectSubcraftMaterials(reqItem, counts, visited, 0, result);
             }
@@ -123,19 +122,18 @@ public final class CraftNeeds {
             if (req == null) {
                 continue;
             }
-            String key = req.item().key;
-            if (counts.getOrDefault(key, 0) > 0) {
-                result.add(key);
+            if (counts.getOrDefault(req.item(), 0) > 0) {
+                result.add(req.item());
             }
         }
         return result;
     }
 
-    private static void collectSubcraftMaterials(Item item, Map<String, Integer> counts, Set<String> visited, int depth, LinkedHashSet<String> out) {
+    private static void collectSubcraftMaterials(Item item, Map<Item, Integer> counts, Set<Item> visited, int depth, LinkedHashSet<Item> out) {
         if (depth >= MAX_SUBCRAFT_DEPTH || item.requirements == null || item.requirements.length == 0) {
             return;
         }
-        if (!canCraftHere(item) || !visited.add(item.key)) {
+        if (!canCraftHere(item) || !visited.add(item)) {
             return;
         }
         for (ItemStack subReq : item.requirements) {
@@ -143,15 +141,15 @@ public final class CraftNeeds {
                 continue;
             }
             Item subItem = subReq.item();
-            int have = counts.getOrDefault(subItem.key, 0);
+            int have = counts.getOrDefault(subItem, 0);
             if (have > 0) {
-                out.add(subItem.key);
+                out.add(subItem);
             }
             if (have < subReq.count()) {
                 collectSubcraftMaterials(subItem, counts, visited, depth + 1, out);
             }
         }
-        visited.remove(item.key);
+        visited.remove(item);
     }
 
     private static boolean canCraftHere(Item item) {

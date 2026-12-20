@@ -17,7 +17,7 @@ public abstract class Particle {
 
     public abstract void draw();
 
-    public abstract void writeToInstance(FloatBuffer dst, int instanceIndex);
+    public abstract void writeTo(FloatBuffer dst, int instanceIndex);
 
     public void reset() {
         alive = false;

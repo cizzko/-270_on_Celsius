@@ -15,11 +15,11 @@ public final class AABB {
     public double centerX() { return minX + (maxX - minX) * .5; }
     public double centerY() { return minY + (maxY - minY) * .5; }
 
-    public short blockMinX() { return toBlock(minX); }
-    public short blockMinY() { return toBlock(minY); }
+    public short blockMinX() { return toBlockMin(minX); }
+    public short blockMinY() { return toBlockMin(minY); }
 
-    public short blockMaxX() { return toBlock(maxX); }
-    public short blockMaxY() { return toBlock(maxY); }
+    public short blockMaxX() { return toBlockMax(maxX); }
+    public short blockMaxY() { return toBlockMax(maxY); }
 
     public void move(Vector2f dv) {
         move(dv.x, dv.y);
@@ -100,7 +100,7 @@ public final class AABB {
     }
 
     public void clampToWorld() {
-        clamp(0, 0, world.sizeX - 1, world.sizeY - 1);
+        clamp(0, 0, world.sizeX, world.sizeY);
     }
 
     public void clampToWorldMargin(int margin) {
@@ -117,11 +117,12 @@ public final class AABB {
         this.maxY += margin;
     }
 
+    /// Переводит AABB в диапазон индексов клеток \[min..max\]
     public void floorToBlock() {
-        minX = toBlock(minX);
-        minY = toBlock(minY);
-        maxX = toBlock(maxX);
-        maxY = toBlock(maxY);
+        minX = blockMinX();
+        minY = blockMinY();
+        maxX = blockMaxX();
+        maxY = blockMaxY();
     }
 
     public void set(AABB rhs) {

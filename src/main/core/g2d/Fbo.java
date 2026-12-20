@@ -1,24 +1,19 @@
 package core.g2d;
 
+import core.Global;
 import core.util.Disposable;
-import java.nio.ByteBuffer;
+
 import static org.lwjgl.opengl.GL46.*;
 
 public final class Fbo implements Disposable {
 
     private final int fboId;
-    private final int colorTex;
+    private int colorTex;
     private int width, height;
 
     public Fbo(int width, int height) {
-        fboId = glGenFramebuffers();
-        colorTex = glGenTextures();
+        fboId = OpenGL.createFramebuffers();
         resize(width, height);
-        OpenGL.saveHandle(colorTex);
-
-        glBindFramebuffer(GL_FRAMEBUFFER, fboId);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTex, 0);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
     public int colorTex() {
@@ -34,15 +29,28 @@ public final class Fbo implements Disposable {
     }
 
     public void resize(int w, int h) {
+        Global.renderThread.ensureThisThread();
+        if (colorTex != 0 && w == width && h == height) {
+            return;
+        }
+        if (colorTex != 0) {
+            OpenGL.deleteHandle(colorTex);
+            glDeleteTextures(colorTex);
+        }
         width = w;
         height = h;
-        glBindTexture(GL_TEXTURE_2D, colorTex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, (ByteBuffer) null);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindTexture(GL_TEXTURE_2D, 0);
+
+        colorTex = OpenGL.createTextures(GL_TEXTURE_2D);
+        OpenGL.bindTexture(GL_TEXTURE_2D, colorTex);
+        OpenGL.textureParameteri(GL_TEXTURE_2D, colorTex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        OpenGL.textureParameteri(GL_TEXTURE_2D, colorTex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        OpenGL.textureParameteri(GL_TEXTURE_2D, colorTex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        OpenGL.textureParameteri(GL_TEXTURE_2D, colorTex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        OpenGL.texStorage2D(GL_TEXTURE_2D, colorTex, 1, GL_RGBA8, w, h);
+        OpenGL.bindTexture(GL_TEXTURE_2D, 0);
+        OpenGL.saveHandle(colorTex);
+
+        OpenGL.framebufferTexture2D(fboId, GL_COLOR_ATTACHMENT0, colorTex);
     }
 
     public void bind() {
@@ -60,8 +68,12 @@ public final class Fbo implements Disposable {
 
     @Override
     public void close() {
-        OpenGL.deleteHandle(colorTex);
-        glDeleteTextures(colorTex);
+        Global.renderThread.ensureThisThread();
+        if (colorTex != 0) {
+            OpenGL.deleteHandle(colorTex);
+            glDeleteTextures(colorTex);
+            colorTex = 0;
+        }
         glDeleteFramebuffers(fboId);
     }
 }

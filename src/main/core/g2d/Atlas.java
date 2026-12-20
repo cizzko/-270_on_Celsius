@@ -32,6 +32,7 @@ public final class Atlas {
     }
 
     public static final class Region implements Drawable {
+        // TODO можно считать хешкод из (x,y) ~ легче и быстрее чем name
         public static final int MAX_EXTENT = Short.MAX_VALUE;
 
         private final Atlas atlas;

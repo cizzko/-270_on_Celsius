@@ -35,14 +35,6 @@ public final class Hotkeys {
         }
     }
 
-    public static boolean isMouseClickedIn(float minX, float minY, float maxX, float maxY) {
-        var mousePos = input.mousePos();
-
-        return mousePos.x >= minX && mousePos.x <= maxX &&
-               mousePos.y >= minY && mousePos.y <= maxY &&
-               input.justClicked(GLFW_MOUSE_BUTTON_LEFT);
-    }
-
     public static void updateHotkeys(PlayGameScene scene) {
         Pause pauseMenu = UIMenus.pause();
         if (Global.input.justPressed(GLFW.GLFW_KEY_ESCAPE)) {

@@ -1,17 +1,18 @@
 package core.graphic;
 
+import core.g2d.Atlas;
+
 import java.awt.image.BufferedImage;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 
-import core.g2d.Atlas;
-
 //todo можно и покрасивее
-
+//TODO чисто текстуры и регионы игрового контента
 public final class TexturePalette {
     private TexturePalette() {}
     private static final HashMap<String, Integer> COLORS = new HashMap<>();
@@ -19,7 +20,15 @@ public final class TexturePalette {
 
     public static final int DEFAULT_COLOR = Color.white;
 
-    public record EdgePoint(float relX, float relY, int color) {}
+    public record EdgePoint(byte relX, byte relY, int color) {
+        public float relXNorm() {
+            return Byte.toUnsignedInt(relX) / 255f;
+        }
+
+        public float relYNorm() {
+            return Byte.toUnsignedInt(relY) / 255f;
+        }
+    }
 
     public static final class TextureEdges {
         private static final EdgePoint[] EMPTY = new EdgePoint[0];
@@ -28,12 +37,17 @@ public final class TexturePalette {
         public final EdgePoint[] right;
         public final EdgePoint[] down;
         public final EdgePoint[] up;
+        public final float widthBlocks;
+        public final float heightBlocks;
 
-        public TextureEdges(EdgePoint[] left, EdgePoint[] right, EdgePoint[] down, EdgePoint[] up) {
+        public TextureEdges(EdgePoint[] left, EdgePoint[] right, EdgePoint[] down, EdgePoint[] up,
+                            float widthBlocks, float heightBlocks) {
             this.left = (left != null && left.length > 0) ? left : EMPTY;
             this.right = (right != null && right.length > 0) ? right : EMPTY;
             this.down = (down != null && down.length > 0) ? down : EMPTY;
             this.up = (up != null && up.length > 0) ? up : EMPTY;
+            this.widthBlocks = widthBlocks;
+            this.heightBlocks = heightBlocks;
         }
 
         public EdgePoint randomLeft(ThreadLocalRandom rnd) {
@@ -57,7 +71,7 @@ public final class TexturePalette {
         return COLORS.getOrDefault(region.name(), DEFAULT_COLOR);
     }
 
-   public static void put(String key, int rgba8888) {
+    public static void put(String key, int rgba8888) {
         COLORS.put(key, rgba8888);
     }
 
@@ -65,7 +79,7 @@ public final class TexturePalette {
         return region != null ? EDGES.get(region.name()) : null;
     }
 
-   public static void putEdges(String key, TextureEdges edgeData) {
+    public static void putEdges(String key, TextureEdges edgeData) {
         EDGES.put(key, edgeData);
     }
 
@@ -80,7 +94,6 @@ public final class TexturePalette {
     }
 
     public static void sampleImage(String key, BitMap pixels) {
-        if (pixels == null || pixels.data() == null) return;
         put(key, boundaryColor(pixels));
         putEdges(key, computeEdges(pixels));
     }
@@ -115,6 +128,8 @@ public final class TexturePalette {
     }
 
     private static TextureEdges computeEdges(int width, int height, PixelRgba reader) {
+        float invWidth = 1.0f / (float) width;
+        float invHeight = 1.0f / (float) height;
         float invBlockSize = 1.0f / (float) GuiDrawing.blockSize;
         int[] outRgba = new int[1];
 
@@ -122,7 +137,7 @@ public final class TexturePalette {
         for (int py = 0; py < height; py++) {
             for (int px = 0; px < width; px++) {
                 if (reader.get(px, py, outRgba)) {
-                    leftList.add(new EdgePoint(px * invBlockSize, (height - 1 - py + 0.5f) * invBlockSize, outRgba[0]));
+                    leftList.add(edgePoint(px * invWidth, (height - 1 - py + 0.5f) * invHeight, outRgba[0]));
                     break;
                 }
             }
@@ -132,7 +147,7 @@ public final class TexturePalette {
         for (int py = 0; py < height; py++) {
             for (int px = width - 1; px >= 0; px--) {
                 if (reader.get(px, py, outRgba)) {
-                    rightList.add(new EdgePoint((px + 1.0f) * invBlockSize, (height - 1 - py + 0.5f) * invBlockSize, outRgba[0]));
+                    rightList.add(edgePoint((px + 1.0f) * invWidth, (height - 1 - py + 0.5f) * invHeight, outRgba[0]));
                     break;
                 }
             }
@@ -142,7 +157,7 @@ public final class TexturePalette {
         for (int px = 0; px < width; px++) {
             for (int py = height - 1; py >= 0; py--) {
                 if (reader.get(px, py, outRgba)) {
-                    downList.add(new EdgePoint((px + 0.5f) * invBlockSize, (height - 1 - py) * invBlockSize, outRgba[0]));
+                    downList.add(edgePoint((px + 0.5f) * invWidth, (height - 1 - py) * invHeight, outRgba[0]));
                     break;
                 }
             }
@@ -152,7 +167,7 @@ public final class TexturePalette {
         for (int px = 0; px < width; px++) {
             for (int py = 0; py < height; py++) {
                 if (reader.get(px, py, outRgba)) {
-                    upList.add(new EdgePoint((px + 0.5f) * invBlockSize, (height - py) * invBlockSize, outRgba[0]));
+                    upList.add(edgePoint((px + 0.5f) * invWidth, (height - py) * invHeight, outRgba[0]));
                     break;
                 }
             }
@@ -162,8 +177,18 @@ public final class TexturePalette {
                 leftList.toArray(new EdgePoint[0]),
                 rightList.toArray(new EdgePoint[0]),
                 downList.toArray(new EdgePoint[0]),
-                upList.toArray(new EdgePoint[0])
+                upList.toArray(new EdgePoint[0]),
+                width * invBlockSize,
+                height * invBlockSize
         );
+    }
+
+    private static EdgePoint edgePoint(float relX, float relY, int color) {
+        return new EdgePoint(to_byte(relX), to_byte(relY), color);
+    }
+
+    private static byte to_byte(float val) {
+        return (byte) Math.round(Math.clamp(val, 0f, 1f) * 255f);
     }
 
     private static int boundaryColor(BufferedImage img, int ox, int oy, int width, int height) {

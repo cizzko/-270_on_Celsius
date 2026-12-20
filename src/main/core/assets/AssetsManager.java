@@ -71,7 +71,7 @@ public final class AssetsManager {
         }
 
         //todo тут можно сделать автоматический регистр
-        register(new ShaderHandler());
+        register(new GraphicShaderHandler());
         register(new FontHandler());
         register(new TextureHandler());
         register(new AtlasHandler());

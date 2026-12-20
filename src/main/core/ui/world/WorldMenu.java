@@ -265,7 +265,7 @@ public final class WorldMenu {
         float w = bg.width() * unit;
         float h = bg.height() * unit;
 
-        try (StackfulRender.StateFrame state = StackfulRender.pushState()) {
+        try (StackfulRender.StateFrame _ = StackfulRender.pushState()) {
             StackfulRender.z(Render.LAYER_GUI);
             StackfulRender.camera(camera);
             StackfulRender.shader(Shaders.defaultShader);
@@ -317,7 +317,7 @@ public final class WorldMenu {
         float flicker = projector.flicker();
         float rateMul = projector.isGlitching() ? 2.2f : 1f;
 
-        try (StackfulRender.StateFrame beamState = StackfulRender.pushState()) {
+        try (StackfulRender.StateFrame _ = StackfulRender.pushState()) {
             StackfulRender.z(Render.LAYER_BLOCKS);
             StackfulRender.blending(Render.BLENDING_ADD);
 

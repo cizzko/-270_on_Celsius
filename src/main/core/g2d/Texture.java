@@ -1,5 +1,6 @@
 package core.g2d;
 
+import core.Global;
 import core.graphic.BitMap;
 import core.util.Disposable;
 
@@ -35,28 +36,42 @@ public final class Texture implements Drawable, Disposable {
     static Texture load(BitMap img, int target,
                         int minFilter, int magFilter,
                         int wrapS, int wrapT) {
+        var rt = Global.renderThread;
+        Texture tex;
+        if (rt == null || rt.isRenderThread() || rt.getState() == Thread.State.NEW) {
+            tex = loadNow(img, target, minFilter, magFilter, wrapS, wrapT);
+        } else {
+            tex = rt.submitAndWait(() -> loadNow(img, target, minFilter, magFilter, wrapS, wrapT));
+        }
+        ResourceCache.texturesById.put(tex.id, tex);
+        return tex;
+    }
+
+    private static Texture loadNow(BitMap img, int target,
+                                   int minFilter, int magFilter,
+                                   int wrapS, int wrapT) {
         short id = genId(target);
+        int glId = Short.toUnsignedInt(id);
 
-        OpenGL.bindTexture(target, id);
+        OpenGL.bindTexture(target, glId);
 
-        OpenGL.textureParameteri(target, id, GL_TEXTURE_MIN_FILTER, minFilter);
-        OpenGL.textureParameteri(target, id, GL_TEXTURE_MAG_FILTER, magFilter);
-        OpenGL.textureParameteri(target, id, GL_TEXTURE_WRAP_S, wrapS);
-        OpenGL.textureParameteri(target, id, GL_TEXTURE_WRAP_T, wrapT);
+        OpenGL.textureParameteri(target, glId, GL_TEXTURE_MIN_FILTER, minFilter);
+        OpenGL.textureParameteri(target, glId, GL_TEXTURE_MAG_FILTER, magFilter);
+        OpenGL.textureParameteri(target, glId, GL_TEXTURE_WRAP_S, wrapS);
+        OpenGL.textureParameteri(target, glId, GL_TEXTURE_WRAP_T, wrapT);
 
         int w = img.width();
         int h = img.height();
         try (img) {
-            OpenGL.texStorage2D(target, id, 1, GL_RGBA8, w, h);
-            OpenGL.texSubImage2D(target, id, 0, 0, 0, w, h, img.glFormat(), img.glType(), img.data());
+            OpenGL.texStorage2D(target, glId, 1, GL_RGBA8, w, h);
+            OpenGL.texSubImage2D(target, glId, 0, 0, 0, w, h, img.glFormat(), img.glType(), img.data());
         }
 
         OpenGL.bindTexture(target, 0);
 
         var tex = new Texture(target, id, w, h);
-        ResourceCache.texturesById.put(id, tex);
 
-        OpenGL.saveHandle(id);
+        OpenGL.saveHandle(glId);
         glFlush();
 
         return tex;
@@ -92,8 +107,9 @@ public final class Texture implements Drawable, Disposable {
     }
 
     public void close() {
+        int glId = Short.toUnsignedInt(id);
         ResourceCache.texturesById.remove(id);
-        OpenGL.deleteHandle(id);
-        glDeleteTextures(id);
+        OpenGL.deleteHandle(glId);
+        glDeleteTextures(glId);
     }
 }

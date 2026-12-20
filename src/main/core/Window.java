@@ -166,6 +166,7 @@ public final class Window extends Application {
         }
 
         //todo порешать с вычислительными на 3.3
+        // окно просит 4.6 Core; compute требует минимум 4.3
         glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
         glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
         glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
@@ -310,7 +311,6 @@ public final class Window extends Application {
         }));
 
         assets.load(Atlas.class, "sprites", AssetsManager.LoadType.SYNC);
-        Shaders.loadAll();
         Render.init();
 
         glClearColor(206f / 255f, 246f / 255f, 1.0f, 1.0f);
@@ -352,12 +352,6 @@ public final class Window extends Application {
 
         input.update();
         gameScene.loop();
-        //технологии!
-        try {
-            AirEffects.update(Time.delta);
-        } catch (Exception e) {
-            log.error(e);
-        }
         StackfulRender.pushRenderList();
 
         nextFrame();

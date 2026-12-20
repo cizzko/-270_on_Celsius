@@ -5,26 +5,39 @@ import static org.lwjgl.opengl.GL46C.*;
 public final class VertexAttribute {
     public final int size;
     public final Type type;
+    public final int divisor;
+    public final Format format;
+    public final int stream;
 
-    private final Format format;
+    VertexAttribute(int size, Type type, int divisor, Format format) {
+        this(size, type, divisor, format, 0);
+    }
 
-    VertexAttribute(int size, Type type, Format format) {
+    VertexAttribute(int size, Type type, int divisor, Format format, int stream) {
         this.size = size;
         this.type = type;
+        this.divisor = divisor;
         this.format = format;
+        this.stream = stream;
     }
 
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
         if (!(o instanceof VertexAttribute that)) return false;
-        return size == that.size && type == that.type && format == that.format;
+        return size == that.size
+               && divisor == that.divisor
+               && stream == that.stream
+               && type == that.type
+               && format == that.format;
     }
 
     @Override
     public int hashCode() {
         int h = 5381;
         h += (h << 5) + h + size;
+        h += (h << 5) + h + divisor;
+        h += (h << 5) + h + stream;
         h += (h << 5) + h + type.hashCode();
         h += (h << 5) + h + format.hashCode();
         return h;
@@ -35,12 +48,18 @@ public final class VertexAttribute {
         return "VertexAttribute{" +
                "size=" + size +
                ", type=" + type +
+               ", divisor=" + divisor +
                ", format=" + format +
+               ", stream=" + stream +
                '}';
     }
 
-    public static VertexAttribute create(int size, Type type, Format format) {
-        return new VertexAttribute(size, type, format);
+    public static VertexAttribute create(int size, Type type, int divisor, Format format) {
+        return new VertexAttribute(size, type, divisor, format);
+    }
+
+    public static VertexAttribute create(int size, Type type, int divisor, Format format, int stream) {
+        return new VertexAttribute(size, type, divisor, format, stream);
     }
 
     public int byteSize() {
@@ -48,22 +67,17 @@ public final class VertexAttribute {
     }
 
     public void enable(int vao, int index, int vertexByteSize, int offset) {
-
         glEnableVertexArrayAttrib(vao, index);
 
-        // 2. Настраиваем формат (вызов уходит в твой enum/класс format)
         format.enable(vao, index, size, type.glType, vertexByteSize, offset);
-        // 3. Стягиваем атрибут и точку привязки буфера в один индекс (для простоты делаем их одинаковыми)
-        glVertexArrayAttribBinding(vao, index, 0);
+        glVertexArrayAttribBinding(vao, index, index);
+        glVertexArrayBindingDivisor(vao, index, divisor);
     }
 
     public void enable(int index, int vertexByteSize, int offset) {
         glEnableVertexAttribArray(index);
         format.enable(index, size, type.glType, vertexByteSize, offset);
-    }
-
-    public void disable(int index) {
-        glDisableVertexAttribArray(index);
+        glVertexAttribDivisor(index, divisor);
     }
 
     public enum Format {

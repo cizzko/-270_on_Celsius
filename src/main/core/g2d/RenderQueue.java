@@ -9,11 +9,7 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
 import org.intellij.lang.annotations.MagicConstant;
 import org.jetbrains.annotations.Nullable;
-import org.lwjgl.glfw.GLFW;
 import org.lwjgl.system.MemoryUtil;
-
-import core.Application;
-import core.Global;
 import core.gen.Uniforms;
 import core.pool.Pool;
 import core.util.Disposable;
@@ -84,7 +80,6 @@ public final class RenderQueue implements Disposable {
 
         RenderList[] array = new RenderList[3] ;
         for (int i = 0; i < array.length; i++) {
-            //todo мне передали что 'RenderList' used without 'try'-with-resources statement
             array[i] = allocRList(KIND_DYNAMIC);
         }
         buffer = new TripleBuffer(array);
@@ -110,14 +105,14 @@ public final class RenderQueue implements Disposable {
 
     public void submitCommandList(RenderList rlist) {
         for (RenderList it = rlist; it != null; it = it.next) {
-            sortAndReorder(it);
+            sort(it);
             drawRange(it, 0, it.itemCount);
         }
     }
 
     public void submitWorld(RenderList rlist) {
         for (RenderList it = rlist; it != null; it = it.next) {
-            sortAndReorder(it);
+            sort(it);
             int guiSplit = findGuiSplitIndex(it);
             drawRange(it, 0, guiSplit);
         }
@@ -125,7 +120,7 @@ public final class RenderQueue implements Disposable {
 
     public void submitGui(RenderList rlist) {
         for (RenderList it = rlist; it != null; it = it.next) {
-            sortAndReorder(it);
+            sort(it);
             int guiSplit = findGuiSplitIndex(it);
             drawRange(it, guiSplit, it.itemCount);
         }
@@ -145,8 +140,8 @@ public final class RenderQueue implements Disposable {
         return low;
     }
 
-    private void sortAndReorder(RenderList rlist) {
-        if (rlist.isEmpty() || rlist.sorted) {
+    private void sort(RenderList rlist) {
+        if (rlist.sorted || rlist.isEmpty()) {
             return;
         }
 
@@ -159,29 +154,15 @@ public final class RenderQueue implements Disposable {
         if (itemCount * RenderItem.BYTE_SIZE >= unorderedItems.byteSize()) return;
 
         int runCount = rlist.runCount;
-        int c;
-        long t;
         // Предполагает что количество нарушений порядка меньше чем itemCount/16
         // поскольку реализация векторизованная на адекватных машинах
         if (runCount < JDK_SORT_MIN_RUNS || runCount < (itemCount >>> 4)) {
-            c = 0;
-            t = System.nanoTime();
             Arrays.sort(sortKeys, 0, itemCount);
-            t = System.nanoTime() - t;
         } else {
-            c = 1;
-            t = System.nanoTime();
             RadixSort.sort(sortKeys, tmp, itemCount);
-            t = System.nanoTime() - t;
         }
 
         rlist.sorted = true;
-
-        if (Global.input.justPressed(GLFW.GLFW_KEY_F4)) {
-            rlist.debug();
-            Application.log.debug("TimeNS: {}", t);
-            Application.log.debug("Type: {}", c == 0 ? "JDK" : "Radix");
-        }
     }
 
     private void drawRange(RenderList rlist, int startIdx, int endIdx) {
@@ -264,12 +245,13 @@ public final class RenderQueue implements Disposable {
                 mesh.setVertexFormat(shader.vertexFormat);
 
                 if (currentUblock != ublock) {
-                    UniformBuffer.Block block = rlist.uniforms.blockSet.id2blocks[ublock];
-                    block.setTo(shader);
+                    UniformBuffer.Block block = rlist.uniforms.id2blocks[ublock];
+                    block.use(shader);
                 }
 
-                if (OpenGL.GL_ARB_bindless_texture || currentTextureId != textureId) {
-                    OpenGL.bindTexture(shaderId, 0, textureId, 0);
+                if ((shader.defaultCompatibilitySet & Shader.HAS_u_texture) != 0 &&
+                        (OpenGL.GL_ARB_bindless_texture || currentTextureId != textureId)) {
+                    OpenGL.bindTexture(shaderId, Uniforms.DefaultShader.u_texture, textureId, 0);
                 }
 
                 currentPrimitiveType = toGlType(primitiveType);

@@ -43,6 +43,10 @@ public final class Color {
         return Integer.rotateRight(argb8888, 24);
     }
 
+    public static int rgbaToArgb8888(int rgba8888) {
+        return Integer.rotateLeft(rgba8888, 24);
+    }
+
     public static Color fromRgba8888(int r, int g, int b, int a) {
         return new Color(r, g, b, a);
     }

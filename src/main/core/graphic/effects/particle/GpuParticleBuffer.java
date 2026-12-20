@@ -1,79 +1,56 @@
 package core.graphic.effects.particle;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.ValueLayout;
 import java.nio.FloatBuffer;
 
-import org.lwjgl.BufferUtils;
-
-import core.g2d.Mesh;
-import core.g2d.Shader;
+import core.g2d.OpenGL;
 import core.g2d.VertexFormat;
 import core.util.Disposable;
 
-import static org.lwjgl.opengl.GL11.GL_FLOAT;
 import static org.lwjgl.opengl.GL11.GL_TRIANGLE_STRIP;
 import static org.lwjgl.opengl.GL46.*;
 
 public final class GpuParticleBuffer implements Disposable {
     public static final int QUAD_VERTICES = 4;
 
-    private final int vao;
     private final int quadVbo;
     private final int instanceVbo;
 
     private final int maxInstances;
     private final int floatStride;
-
-    private static final FloatBuffer QUAD;
-    static {
-        float[] q = {0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f};
-        QUAD = BufferUtils.createFloatBuffer(q.length);
-        QUAD.put(q).flip();
-    }
+    private VertexFormat format;
 
     public GpuParticleBuffer(int maxInstances, int floatStride) {
         this.maxInstances = maxInstances;
         this.floatStride = floatStride;
 
-        this.vao = glGenVertexArrays();
-        this.quadVbo = glGenBuffers();
-        this.instanceVbo = glGenBuffers();
+        this.quadVbo = OpenGL.createBuffer();
+        this.instanceVbo = OpenGL.createBuffer();
 
-        glBindVertexArray(this.vao);
+        OpenGL.bindBuffer(GL_ARRAY_BUFFER, quadVbo);
+        try (var larena = Arena.ofConfined()) {
+            var quad = larena.allocateFrom(ValueLayout.JAVA_FLOAT,
+                    0f, 0f,
+                    1f, 0f,
+                    0f, 1f,
+                    1f, 1f);
+            glBufferData(GL_ARRAY_BUFFER, quad.asByteBuffer(), GL_STATIC_DRAW);
+        }
 
-        glBindBuffer(GL_ARRAY_BUFFER, this.quadVbo);
-        glBufferData(GL_ARRAY_BUFFER, QUAD, GL_STATIC_DRAW);
-        glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, 0);
-        glEnableVertexAttribArray(0);
-        glVertexAttribDivisor(0, 0);
-
-        glBindBuffer(GL_ARRAY_BUFFER, this.instanceVbo);
+        OpenGL.bindBuffer(GL_ARRAY_BUFFER, instanceVbo);
         glBufferData(GL_ARRAY_BUFFER, (long) maxInstances * floatStride * Float.BYTES, GL_DYNAMIC_DRAW);
-
-        glBindVertexArray(0);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        OpenGL.bindBuffer(GL_ARRAY_BUFFER, 0);
     }
 
-    public void setupInstanceAttribs(VertexFormat instFormat) {
-        int stride = instFormat.vertexByteSize();
-        glBindVertexArray(vao);
-        glBindBuffer(GL_ARRAY_BUFFER, instanceVbo);
-
-        attribFloat(1, 2, stride, 0);
-        attribFloat(2, 1, stride, 8);
-        attribFloat(3, 1, stride, 12);
-        attribFloat(4, 1, stride, 16);
-        attribFloat(5, 1, stride, 20);
-        attribFloat(6, 1, stride, 24);
-        attribFloat(7, 1, stride, 28);
-
-        glBindVertexArray(0);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-    }
-
-    private void attribFloat(int location, int size, int strideBytes, int offsetBytes) {
-        glEnableVertexAttribArray(location);
-        glVertexAttribPointer(location, size, GL_FLOAT, false, strideBytes, offsetBytes);
-        glVertexAttribDivisor(location, 1);
+    public void setupInstanceAttribs(VertexFormat format) {
+        int expectedInstanceBytes = floatStride * Float.BYTES;
+        if (format.vertexByteSize(1) != expectedInstanceBytes) {
+            throw new IllegalArgumentException(
+                    "Instance stream stride mismatch: format=" + format.vertexByteSize(1) +
+                    ", buffer=" + expectedInstanceBytes);
+        }
+        this.format = format;
     }
 
     public void uploadInstances(FloatBuffer data, int count) {
@@ -93,15 +70,14 @@ public final class GpuParticleBuffer implements Disposable {
         data.position(savedPos).limit(savedLimit);
     }
 
-    public void draw(Shader shader, int instanceCount) {
-        if (instanceCount <= 0) {
+    public void draw(int instanceCount) {
+        if (instanceCount <= 0 || format == null) {
             return;
         }
-        shader.use();
-        glBindVertexArray(vao);
+        format.setup(quadVbo, instanceVbo);
+        format.bind();
         glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, QUAD_VERTICES, instanceCount);
         glBindVertexArray(0);
-        Mesh.resetBindState();
     }
 
     public int maxInstances() {
@@ -116,6 +92,5 @@ public final class GpuParticleBuffer implements Disposable {
     public void close() {
         glDeleteBuffers(quadVbo);
         glDeleteBuffers(instanceVbo);
-        glDeleteVertexArrays(vao);
     }
 }

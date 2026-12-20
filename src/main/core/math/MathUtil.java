@@ -51,7 +51,7 @@ public final class MathUtil {
                     fmaWinCount++;
                 }
             }
-            Application.log.info("FMA test passed: " + (fmaWinCount >= 3));
+            Application.log.info("FMA test passed: {}", fmaWinCount >= 3);
 
             return fmaWinCount >= 3;
         } catch (Throwable t) {

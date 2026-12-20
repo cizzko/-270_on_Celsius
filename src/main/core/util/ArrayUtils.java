@@ -15,12 +15,4 @@ public class ArrayUtils {
         }
         return -1; // not found or null
     }
-
-    public static int findEqualsObjects(Object[] array, Object equalsObject) {
-        return (int) Arrays.stream(array).filter(obj -> obj != null && obj.equals(equalsObject)).count();
-    }
-
-    public static int findDistinctObjects(Object[] array) {
-        return (int) Arrays.stream(array).filter(Objects::nonNull).distinct().count();
-    }
 }

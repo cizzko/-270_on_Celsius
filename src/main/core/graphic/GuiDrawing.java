@@ -14,7 +14,9 @@ import static core.g2d.StackfulRender.*;
 import static core.graphic.WorldDrawing.viewport;
 
 /// Примитивы рендера в интерфейсе игры
-public class GuiDrawing {
+public final class GuiDrawing {
+    private GuiDrawing() {}
+
     // Размер блока в пикселях (базовый),
     // при изменении от него отталкивается масштабирование мира
     public static final int blockSize  = 48;
@@ -36,7 +38,7 @@ public class GuiDrawing {
             drawText(x + ox + (i * 54), y + 3,
                     itemPredicate.count() > 9 ? "9+" : String.valueOf(itemPredicate.count()), Styles.DIRTY_BRIGHT_BLACK);
 
-            Item item = itemPredicate.ref().any();
+            Item item = itemPredicate.ref().first();
             float uiScale = item.uiScale();
             var tex = item.texture;
             draw(tex, x + ox + (i * 54) + 5, y + 15,

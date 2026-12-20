@@ -1,12 +1,14 @@
 package core.graphic.effects;
 
+import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 
+import core.Global;
+import core.gen.Bindings;
+import core.gen.Uniforms;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.system.MemoryStack;
-
-import core.GameSettings;
 import core.PlayGameScene;
 import core.Time;
 import core.World.TempMapGpuHost;
@@ -14,6 +16,7 @@ import core.World.TemperatureMap;
 import core.content.blocks.Block;
 import core.g2d.Fbo;
 import core.g2d.Mesh;
+import core.g2d.OpenGL;
 import core.g2d.Shader;
 import core.g2d.Shaders;
 import core.math.Rectangle;
@@ -21,7 +24,6 @@ import core.util.Disposable;
 
 import static core.Global.camera;
 import static core.Global.gameScene;
-import static core.Global.gameSettings;
 import static core.Global.input;
 import static core.Global.player;
 import static core.Global.world;
@@ -71,21 +73,8 @@ public final class HeatHazePost implements Disposable {
 
     private volatile boolean active;
 
-    public static GameSettings.EffectsQuality quality() {
-        if (gameSettings == null || gameSettings.render == null || gameSettings.render.effectsQuality == null) {
-            return GameSettings.EffectsQuality.HIGH;
-        }
-        return gameSettings.render.effectsQuality;
-    }
-
     public boolean active() {
-        if (!enabled) {
-            return false;
-        }
-        if (!(gameScene instanceof PlayGameScene)) {
-            return false;
-        }
-        if (player == null || world == null) {
+        if (!enabled || world == null) {
             return false;
         }
         return active;
@@ -126,7 +115,7 @@ public final class HeatHazePost implements Disposable {
             return;
         }
         TempMapGpuHost host = TemperatureMap.gpuHost();
-        boolean useGpu = TemperatureMap.USE_GPU_THERMAL && host != null && host.isInited();
+        boolean useGpu = host != null && host.isInited();
         if (!useGpu && rateTex == -1) {
             return;
         }
@@ -146,46 +135,46 @@ public final class HeatHazePost implements Disposable {
 
         Shader shader = Shaders.heatHaze;
         shader.use();
-        shader.setUniformTexture2d("u_scene", (short) fbo.colorTex(), 0);
-        shader.setUniformVec2f("u_camera_origin", boundsX, boundsY);
-        shader.setUniformVec2f("u_camera_size", boundsW, boundsH);
-        shader.setUniformFloat("u_time", elapsed);
-        shader.setUniformFloat("u_visCut", VIS_CUT);
-        shader.setUniformFloat("u_zoom", camera.zoom());
-        shader.setUniformFloat("u_effectScale", quality().hazeScale);
-        shader.setUniformInt("u_hazeMode", TemperatureMap.HAZE_MODE);
-        shader.setUniformFloat("u_sigmaLow", SIGMA_LOW);
-        shader.setUniformFloat("u_sigmaHigh", SIGMA_HIGH);
-        shader.setUniformFloat("u_deltaLow", DELTA_LOW);
-        shader.setUniformFloat("u_deltaHigh", DELTA_HIGH);
-        shader.setUniformInt("u_ageMax", AGE_MAX);
-        shader.setUniformFloat("u_holdMin", HOLD_MIN);
-        shader.setUniformFloat("u_prevOffset", TemperatureMap.HAZE_PREV_OFFSET);
-        shader.setUniformFloat("u_prevScale", TemperatureMap.HAZE_PREV_SCALE);
+        shader.setUniformTexture2d(Uniforms.HeatHazeShader.u_scene, (short) fbo.colorTex(), 0);
+        shader.setUniformVec2f(Uniforms.HeatHazeShader.u_camera_origin, boundsX, boundsY);
+        shader.setUniformVec2f(Uniforms.HeatHazeShader.u_camera_size, boundsW, boundsH);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_time, elapsed);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_visCut, VIS_CUT);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_zoom, camera.zoom());
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_effectScale, Global.gameSettings.render.effectsQuality.hazeScale);
+        shader.setUniformInt(Uniforms.HeatHazeShader.u_hazeMode, TemperatureMap.HAZE_MODE);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_sigmaLow, SIGMA_LOW);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_sigmaHigh, SIGMA_HIGH);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_deltaLow, DELTA_LOW);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_deltaHigh, DELTA_HIGH);
+        shader.setUniformInt(Uniforms.HeatHazeShader.u_ageMax, AGE_MAX);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_holdMin, HOLD_MIN);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_prevOffset, TemperatureMap.HAZE_PREV_OFFSET);
+        shader.setUniformFloat(Uniforms.HeatHazeShader.u_prevScale, TemperatureMap.HAZE_PREV_SCALE);
         TemperatureMap.HAZE_HOLD_SIGMA = SIGMA_LOW + VIS_CUT * (SIGMA_HIGH - SIGMA_LOW);
         TemperatureMap.HAZE_DELTA_HOLD = DELTA_LOW + VIS_CUT * (DELTA_HIGH - DELTA_LOW);
 
         if (useGpu) {
-            shader.setUniformFloat("u_useGpuHaze", 1f);
-            shader.setUniformInt("u_worldWidth", TemperatureMap.worldWidth());
-            shader.setUniformInt("u_worldHeight", TemperatureMap.worldHeight());
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, host.solidSsbo());
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, host.tInSsbo());
-            if (TemperatureMap.HAZE_MODE == 2) {
+            shader.setUniformFloat(Uniforms.HeatHazeShader.u_useGpuHaze, 1f);
+            shader.setUniformInt(Uniforms.HeatHazeShader.u_worldWidth, TemperatureMap.worldWidth());
+            shader.setUniformInt(Uniforms.HeatHazeShader.u_worldHeight, TemperatureMap.worldHeight());
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.Solid, host.solidSsbo());
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.TIn, host.tInSsbo());
+            if (TemperatureMap.HAZE_MODE == TemperatureMap.HAZE_MODE_MEDIUM) {
                 host.ensureHazePack();
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE, host.hazePackSsbo());
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE_HOLD, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.Haze, host.hazePackSsbo());
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.HazeHold, 0);
             } else {
                 host.ensureHazeHigh();
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE, host.hazeSsbo());
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE_HOLD, host.hazeHoldSsbo());
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.Haze, host.hazeSsbo());
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.HazeHold, host.hazeHoldSsbo());
             }
         } else {
-            shader.setUniformFloat("u_useGpuHaze", 0f);
-            shader.setUniformTexture2d("u_tempRate", (short) rateTex, 1);
-            shader.setUniformVec2f("u_mask_origin", (float) maskLoX, (float) maskLoY);
-            shader.setUniformVec2f("u_mask_cells", (float) texCapW, (float) texCapH);
-            shader.setUniformVec2f("u_region_cells", (float) regionW, (float) regionH);
+            shader.setUniformFloat(Uniforms.HeatHazeShader.u_useGpuHaze, 0f);
+            shader.setUniformTexture2d(Uniforms.HeatHazeShader.u_tempRate, (short) rateTex, 1);
+            shader.setUniformVec2f(Uniforms.HeatHazeShader.u_mask_origin, (float) maskLoX, (float) maskLoY);
+            shader.setUniformVec2f(Uniforms.HeatHazeShader.u_mask_cells, (float) texCapW, (float) texCapH);
+            shader.setUniformVec2f(Uniforms.HeatHazeShader.u_region_cells, (float) regionW, (float) regionH);
         }
 
         glBindVertexArray(fullscreenVao);
@@ -194,12 +183,12 @@ public final class HeatHazePost implements Disposable {
             if (useGpu) {
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             } else {
-                shader.setUniformFloat("u_maskOverlay", 0f);
-                shader.setUniformFloat("u_flat", 1f);
+                shader.setUniformFloat(Uniforms.HeatHazeShader.u_maskOverlay, 0f);
+                shader.setUniformFloat(Uniforms.HeatHazeShader.u_flat, 1f);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
                 if (blockVertCount > 0) {
                     glBindVertexArray(blockVao);
-                    shader.setUniformFloat("u_flat", 0f);
+                    shader.setUniformFloat(Uniforms.HeatHazeShader.u_flat, 0f);
                     glDrawArrays(GL_TRIANGLES, 0, blockVertCount);
                 }
 
@@ -208,8 +197,8 @@ public final class HeatHazePost implements Disposable {
                     glEnable(GL_BLEND);
                     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
                                         GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                    shader.setUniformFloat("u_maskOverlay", 1f);
-                    shader.setUniformFloat("u_flat", 0f);
+                    shader.setUniformFloat(Uniforms.HeatHazeShader.u_maskOverlay, 1f);
+                    shader.setUniformFloat(Uniforms.HeatHazeShader.u_flat, 0f);
                     glBindVertexArray(blockVao);
                     glDrawArrays(GL_TRIANGLES, 0, blockVertCount);
                     if (!oBlend) {
@@ -219,16 +208,14 @@ public final class HeatHazePost implements Disposable {
             }
         } finally {
             if (useGpu) {
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE, 0);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, TempMapGpuHost.B_HAZE_HOLD, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.Solid, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.TIn, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.Haze, 0);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HeatHazeShader.HazeHold, 0);
             }
             glViewport(input.viewportX(), input.viewportY(), input.viewportWidth(), input.viewportHeight());
         }
         glBindVertexArray(0);
-
-        Mesh.resetBindState();
 
         if (blendWasEnabled) {
             glEnable(GL_BLEND);
@@ -402,7 +389,7 @@ public final class HeatHazePost implements Disposable {
         maskLoY = loY;
 
         TempMapGpuHost host = TemperatureMap.gpuHost();
-        if (TemperatureMap.USE_GPU_THERMAL && host != null && host.isInited()) {
+        if (host != null && host.isInited()) {
             active = true;
             return;
         }
@@ -458,30 +445,14 @@ public final class HeatHazePost implements Disposable {
             return;
         }
         TempMapGpuHost host = TemperatureMap.gpuHost();
-        if (TemperatureMap.USE_GPU_THERMAL && host != null && host.isInited()) {
+        if (host != null && host.isInited()) {
             return;
         }
         ensureRateTexture(regionW, regionH);
         uploadRate();
     }
 
-    private static float smoothstep(float edge0, float edge1, float x) {
-        float t = Math.clamp((x - edge0) / (edge1 - edge0), 0f, 1f);
-        return t * t * (3f - 2f * t);
-    }
-
     private void ensureRateTexture(int w, int h) {
-        if (rateTex == -1) {
-            rateTex = glGenTextures();
-            glBindTexture(GL_TEXTURE_2D, rateTex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-            glBindTexture(GL_TEXTURE_2D, 0);
-        }
         regionW = w;
         regionH = h;
         int targetW = texCapW == 0 ? Math.min(w + MASK_DRIFT_PAD, MAX_MASK_CELLS) : w;
@@ -493,9 +464,21 @@ public final class HeatHazePost implements Disposable {
             if (rateBytes == null || rateBytes.capacity() < size) {
                 rateBytes = BufferUtils.createByteBuffer(size);
             }
-            glBindTexture(GL_TEXTURE_2D, rateTex);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, texCapW, texCapH, 0, GL_RED, GL_UNSIGNED_BYTE, (ByteBuffer) null);
-            glBindTexture(GL_TEXTURE_2D, 0);
+            if (rateTex != -1) {
+                OpenGL.deleteHandle(rateTex);
+                glDeleteTextures(rateTex);
+            }
+            rateTex = OpenGL.createTextures(GL_TEXTURE_2D);
+            OpenGL.bindTexture(GL_TEXTURE_2D, rateTex);
+            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_BASE_LEVEL, 0);
+            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_MAX_LEVEL, 0);
+            OpenGL.texStorage2D(GL_TEXTURE_2D, rateTex, 1, GL_R8, texCapW, texCapH);
+            OpenGL.bindTexture(GL_TEXTURE_2D, 0);
+            OpenGL.saveHandle(rateTex);
         }
     }
 
@@ -508,9 +491,9 @@ public final class HeatHazePost implements Disposable {
         }
         rateBytes.flip();
 
-        glBindTexture(GL_TEXTURE_2D, rateTex);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, regionW, regionH, GL_RED, GL_UNSIGNED_BYTE, rateBytes);
-        glBindTexture(GL_TEXTURE_2D, 0);
+        OpenGL.bindTexture(GL_TEXTURE_2D, rateTex);
+        OpenGL.texSubImage2D(GL_TEXTURE_2D, rateTex, 0, 0, 0, regionW, regionH, GL_RED, GL_UNSIGNED_BYTE, MemorySegment.ofBuffer(rateBytes));
+        OpenGL.bindTexture(GL_TEXTURE_2D, 0);
     }
 
     @Override
@@ -520,6 +503,7 @@ public final class HeatHazePost implements Disposable {
             fbo = null;
         }
         if (rateTex != -1) {
+            OpenGL.deleteHandle(rateTex);
             glDeleteTextures(rateTex);
             rateTex = -1;
             texCapW = 0;

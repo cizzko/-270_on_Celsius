@@ -31,10 +31,6 @@ public class SparkParticle extends SphereParticle {
 
     @Override
     public void update(float dt) {
-        if (!alive) {
-            return;
-        }
-
         life += dt;
         if (life >= maxLife) {
             alive = false;
