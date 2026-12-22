@@ -261,6 +261,9 @@ public final class Shader implements Disposable {
 
     public void setUniformFloat(int location, float value) { OpenGL.Uniform1f(glHandle, location, value); }
     public void setUniformInt(int location, int value) { OpenGL.Uniform1i(glHandle, location, value); }
+
+    /// GLSL bool-униформа грузится через glUniform1i (glUniform1b в OpenGL нет).
+    public void setUniformBool(int location, boolean value) { OpenGL.Uniform1i(glHandle, location, value ? 1 : 0); }
     public void setUniformVec2f(int location, float x, float y) { OpenGL.Uniform2f(glHandle, location, x, y); }
     public void setUniformTexture2d(int location, short texId, int bindSlot) { OpenGL.bindTexture(glHandle, location, texId, bindSlot); }
 }

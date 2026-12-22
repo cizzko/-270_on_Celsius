@@ -83,11 +83,12 @@ public class ChestEntity extends BaseBlockEntity<Chest> {
                     // StackfulRender.draw(tex, mousePos.x - 15, mousePos.y - 15, tex.width() * uiScale, tex.height() * uiScale);
                 }
             } else {
-                Point2i inventoryUMB = Inventory.getFocusedItemIdx();
-                if (inventoryUMB != null && player.getItem(inventoryUMB) == null) {
-                    ItemGrid.moveTo(getStorage(), player.items(), draggedCell, inventoryUMB);
-                }
-                draggedCell = null;
+                // TODO
+                // Point2i inventoryUMB = Inventory.getFocusedItemIdx();
+                // if (inventoryUMB != null && player.getItem(inventoryUMB) == null) {
+                //     ItemGrid.moveTo(getStorage(), player.items(), draggedCell, inventoryUMB);
+                // }
+                // draggedCell = null;
             }
         }
     }

@@ -22,8 +22,8 @@ uniform float u_velocityDiffusion, u_velocityCutoff;
 uniform float u_condSky, u_condGround, u_coreTemp, u_spaceTemp, u_coolingSlope;
 uniform float u_condScale, u_capacityScale;
 uniform float u_atmosRate, u_radRate, u_radTRef4, u_solarFlux;
-uniform int u_useCooling, u_useAtmos, u_useRad, u_useSolar, u_noVelDiffusion;
-uniform int u_worldWidth, u_worldHeight, u_solidConduction;
+uniform bool u_useCooling, u_useAtmos, u_useRad, u_useSolar, u_noVelDiffusion;
+uniform int u_worldWidth, u_worldHeight;
 
 bool isSolid(int idx) {
     return ((solidBits[idx >> 5] >> uint(idx & 31)) & 1u) != 0u;
@@ -50,6 +50,9 @@ float capOf(int rawCap) {
 }
 
 float faceK(float kA, float kB, float capA, float capB) {
+    if (kA <= 0.0 || kB <= 0.0) {
+        return 0.0;
+    }
     precise float rawK = u_condScale * (kA + kB) * 0.5;
     precise float maxNumerator = 0.25 * min(capA, capB);
     precise float maxK = float(double(maxNumerator) / double(u_dt));
@@ -93,7 +96,7 @@ void main() {
 
     precise float heightFraction = float(double(y) / double(h - 1));
     precise float coolingFlux = u_coolingSlope * heightFraction * tempA;
-    if (u_useCooling != 0) {
+    if (u_useCooling) {
         totalFlux -= coolingFlux;
     }
 
@@ -103,7 +106,7 @@ void main() {
         currentT = 0.0;
     }
 
-    if (u_useAtmos != 0 && !isSolid(idx) && yy >= surfaceY[wx]) {
+    if (u_useAtmos && !isSolid(idx) && yy >= surfaceY[wx]) {
         precise float atmosHeightFraction = float(double(y) / double(h - 1));
         precise float heightFactor = atmosHeightFraction * atmosHeightFraction;
         precise float cooling = u_atmosRate * heightFactor * (currentT - u_spaceTemp) * u_dt;
@@ -111,7 +114,7 @@ void main() {
     }
 
     if (((surfBits[idx >> 5] >> uint(idx & 31)) & 1u) != 0u) {
-        if (u_useRad != 0) {
+        if (u_useRad) {
             precise float tKelvin = max(currentT + 270.0, 1.0);
             precise float t2 = tKelvin * tKelvin;
             precise float t4 = t2 * t2;
@@ -119,7 +122,7 @@ void main() {
             precise float cooling = u_radRate * emissivityAt(idx) * normalized * u_dt;
             currentT = max(currentT - cooling, u_spaceTemp);
         }
-        if (u_useSolar != 0) {
+        if (u_useSolar) {
             uint sunByte = (sunFactorBytes[wx >> 2] >> uint((wx & 3) << 3)) & 0xFFu;
             precise float sunFactor = float(sunByte) / 255.0;
             precise float heatGain = u_solarFlux * (1.0 - albedoAt(idx)) * sunFactor * u_dt;
@@ -136,7 +139,7 @@ void main() {
     }
 
     precise float nextVx, nextVy;
-    if (u_noVelDiffusion != 0) {
+    if (u_noVelDiffusion) {
         nextVx = vxIn[idx] * u_damping;
         nextVy = fma(currentT, u_buoyancyK, vyIn[idx]) * u_damping;
     } else {
@@ -177,7 +180,7 @@ void main() {
     if (u_gravityStrength != 0.0) {
         nextVy += u_gravityStrength;
     }
-    if (yy > 0 && isSolid((yy - 1) * w + wx) && nextVy < 0.0) {
+    if (yy > 0 && nextVy < 0.0 && isSolid((yy - 1) * w + wx)) {
         precise float fallSpeed = abs(nextVy);
         nextVy = 0.0;
         precise float splashBoost = fallSpeed * 1.8;

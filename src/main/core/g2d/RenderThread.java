@@ -12,6 +12,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
+import core.util.FrameTimeProfiler;
 import core.util.FutureUtil;
 import org.jctools.queues.atomic.MpscAtomicArrayQueue;
 import org.lwjgl.opengl.GL;
@@ -204,6 +205,9 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
     private long prevSwapTime;
     private long frameCounterTime;
     private int fpsMeasurement;
+    private long lastPresentNs;
+    private final FrameTimeProfiler frameProfiler = new FrameTimeProfiler(600);
+    private volatile float frameP99Ms;
     @SuppressWarnings("unused")
     private int fps; // opaque поскольку это счётчик и порядок эффектов неважен
 
@@ -224,14 +228,22 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
 
     public int fps() { return (int)FPS.getOpaque(this); }
 
+    public float frameP99Ms() { return frameP99Ms; }
+
     private void updateTime() {
         long now = System.nanoTime();
+
+        if (lastPresentNs != 0L) {
+            frameProfiler.addFrameTime((now - lastPresentNs) * 1e-9f);
+        }
+        lastPresentNs = now;
 
         if (now - frameCounterTime >= 1_000_000_000L) {
             frameCounterTime = now;
 
             FPS.setOpaque(this, fpsMeasurement);
             fpsMeasurement = 0;
+            frameP99Ms = frameProfiler.p99Ms();
         }
 
         fpsMeasurement++;

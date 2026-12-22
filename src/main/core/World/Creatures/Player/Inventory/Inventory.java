@@ -18,9 +18,6 @@ import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntComparator;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-
-import org.jetbrains.annotations.Nullable;
-
 import core.Time;
 import core.World.Creatures.Physics;
 import core.World.Creatures.Player.WorkbenchMenu.CraftNeeds;
@@ -1339,15 +1336,6 @@ public class Inventory {
 
     public static boolean hasCompactVisible() {
         return inventoryOpen && (!display.isEmpty() || !activeEntities.isEmpty());
-    }
-
-    public static void draw() { }
-    public static @Nullable Point2i getFocusedItemIdx() { return null; }
-    public static boolean addItem(Item item) {
-        return player.addItem(new ItemStack(item)) != InventoryComponent.TransitionResult.FAILED;
-    }
-    public static boolean addItemStack(ItemStack item) {
-        return player.addItem(item) != InventoryComponent.TransitionResult.FAILED;
     }
 
     private static int activeItemIdx(int index) {

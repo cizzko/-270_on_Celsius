@@ -156,7 +156,6 @@ public final class PlayGameScene extends GameScene {
         GuiDrawing.drawBlocksGui();
 
         uiScene.draw();
-        Inventory.draw();
         drawCurrentHP();
         Debug.drawTextValues();
         Commandline.draw();

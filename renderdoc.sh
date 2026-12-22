@@ -1,6 +1,136 @@
-#!/usr/bin/zsh
+#!/usr/bin/env zsh
+#
+# Запуск игры под RenderDoc.
+#
+# Module-path и classpath больше не захардкожены: они берутся из Gradle
+# (runtimeClasspath), поэтому скрипт не ломается при смене версий зависимостей
+# и при переносе проекта в другой каталог.
+#
+# Использование:
+#   ./renderdoc.sh              # запустить игру под RenderDoc (F12 — захват кадра)
+#   ./renderdoc.sh --opt-capture-callstacks --opt-api-validation
+#                               # доп. опции renderdoccmd (см. renderdoccmd capture --help)
+#   ./renderdoc.sh -- --packaged
+#                               # аргументы после "--" уходят самой игре
+#   DRY_RUN=1 ./renderdoc.sh    # только показать команду запуска
+#
+# Захваты складываются в tmp/renderdoc/, открывать через qrenderdoc:
+#   qrenderdoc tmp/renderdoc
 
-renderdoccmd capture \
-    --opt-hook-children --wait-for-exit --working-dir . \
-    /usr/lib/jvm/default/bin/java \
-    --enable-native-access=org.lwjgl --enable-native-access=org.lwjgl.opengl -XX:-OmitStackTraceInFastThrow --module-path /mnt/ssd/IdeaProjects/Pchola99/-270_on_Celsius/build/classes/java/main:/mnt/ssd/IdeaProjects/Pchola99/-270_on_Celsius/build/resources/main:/home/skat/.gradle/caches/modules-2/files-2.1/it.unimi.dsi/fastutil/8.5.18/a6cff377eecc19c2037bf31568a6d7106b50ba1f/fastutil-8.5.18.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.apache.logging.log4j/log4j-core/3.0.0-beta2/49714119d6a0f3731d080381f5ddcd61fab27fc3/log4j-core-3.0.0-beta2.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.apache.logging.log4j/log4j-iostreams/3.0.0-beta2/d4c8834a275999f1917288b7a8e307dbc58411e8/log4j-iostreams-3.0.0-beta2.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.apache.logging.log4j/log4j-plugins/3.0.0-beta2/dc24089857163f36a6f3adb8b9036628def859c4/log4j-plugins-3.0.0-beta2.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.apache.logging.log4j/log4j-api/3.0.0-beta2/3df0cf119d50a1840f39e3dd75dbceebb46079f2/log4j-api-3.0.0-beta2.jar:/home/skat/.gradle/caches/modules-2/files-2.1/com.fasterxml.jackson.core/jackson-core/2.21.3/3358e9345dd0f2537c47bee152c0377df6c81ad5/jackson-core-2.21.3.jar:/home/skat/.gradle/caches/modules-2/files-2.1/com.fasterxml.jackson.core/jackson-databind/2.21.3/aa7ccec161c275f3e6332666ab758916f3120714/jackson-databind-2.21.3.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.jetbrains/annotations/26.1.0/c1e9226d7ca6661020c58c94397da0cc3673d5e4/annotations-26.1.0.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-glfw/3.4.1/a782b1ddd175c9107bf300fd92920579ea65e2a4/lwjgl-glfw-3.4.1.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-glfw/3.4.1/23cdf7655ce9f3b27ad90f08e73345e0d5b46362/lwjgl-glfw-3.4.1-natives-linux.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-jemalloc/3.4.1/16b663092854fc6adfe0a941e61cae2bb2e437b6/lwjgl-jemalloc-3.4.1.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-jemalloc/3.4.1/b83c82d941f2e624d150d6d1e2efcf4ea49ff8ea/lwjgl-jemalloc-3.4.1-natives-linux.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-opengl/3.4.1/830412cab823c029cda6b9729f9d2ed36cf79959/lwjgl-opengl-3.4.1.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-opengl/3.4.1/b750599f0e75ddb19f1d0fe993f3011334b710ae/lwjgl-opengl-3.4.1-natives-linux.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl/3.4.1/6105690714874b995aa7812e4f7732a21109276c/lwjgl-3.4.1.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl/3.4.1/2734e106bd95db49fe0da8cf8bf7fd96475c436c/lwjgl-3.4.1-natives-linux.jar:/home/skat/.gradle/caches/modules-2/files-2.1/com.fasterxml.jackson.core/jackson-annotations/2.21/b1bc1868bf02dc0bd6c7836257a036a331005309/jackson-annotations-2.21.jar --patch-module core.main=/mnt/ssd/IdeaProjects/Pchola99/-270_on_Celsius/build/resources/main -Dfile.encoding=UTF-8 -Duser.country=RU -Duser.language=ru -Duser.variant -Dorg.lwjgl.librarypath=build/natives -ea -cp /mnt/ssd/IdeaProjects/Pchola99/-270_on_Celsius/build/resources/main --module-path /mnt/ssd/IdeaProjects/Pchola99/-270_on_Celsius/build/classes/java/main:/home/skat/.gradle/caches/modules-2/files-2.1/it.unimi.dsi/fastutil/8.5.18/a6cff377eecc19c2037bf31568a6d7106b50ba1f/fastutil-8.5.18.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.apache.logging.log4j/log4j-core/3.0.0-beta2/49714119d6a0f3731d080381f5ddcd61fab27fc3/log4j-core-3.0.0-beta2.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.apache.logging.log4j/log4j-iostreams/3.0.0-beta2/d4c8834a275999f1917288b7a8e307dbc58411e8/log4j-iostreams-3.0.0-beta2.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.apache.logging.log4j/log4j-plugins/3.0.0-beta2/dc24089857163f36a6f3adb8b9036628def859c4/log4j-plugins-3.0.0-beta2.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.apache.logging.log4j/log4j-api/3.0.0-beta2/3df0cf119d50a1840f39e3dd75dbceebb46079f2/log4j-api-3.0.0-beta2.jar:/home/skat/.gradle/caches/modules-2/files-2.1/com.fasterxml.jackson.core/jackson-core/2.21.3/3358e9345dd0f2537c47bee152c0377df6c81ad5/jackson-core-2.21.3.jar:/home/skat/.gradle/caches/modules-2/files-2.1/com.fasterxml.jackson.core/jackson-databind/2.21.3/aa7ccec161c275f3e6332666ab758916f3120714/jackson-databind-2.21.3.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.jetbrains/annotations/26.1.0/c1e9226d7ca6661020c58c94397da0cc3673d5e4/annotations-26.1.0.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-glfw/3.4.1/a782b1ddd175c9107bf300fd92920579ea65e2a4/lwjgl-glfw-3.4.1.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-glfw/3.4.1/23cdf7655ce9f3b27ad90f08e73345e0d5b46362/lwjgl-glfw-3.4.1-natives-linux.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-jemalloc/3.4.1/16b663092854fc6adfe0a941e61cae2bb2e437b6/lwjgl-jemalloc-3.4.1.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-jemalloc/3.4.1/b83c82d941f2e624d150d6d1e2efcf4ea49ff8ea/lwjgl-jemalloc-3.4.1-natives-linux.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-opengl/3.4.1/830412cab823c029cda6b9729f9d2ed36cf79959/lwjgl-opengl-3.4.1.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl-opengl/3.4.1/b750599f0e75ddb19f1d0fe993f3011334b710ae/lwjgl-opengl-3.4.1-natives-linux.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl/3.4.1/6105690714874b995aa7812e4f7732a21109276c/lwjgl-3.4.1.jar:/home/skat/.gradle/caches/modules-2/files-2.1/org.lwjgl/lwjgl/3.4.1/2734e106bd95db49fe0da8cf8bf7fd96475c436c/lwjgl-3.4.1-natives-linux.jar:/home/skat/.gradle/caches/modules-2/files-2.1/com.fasterxml.jackson.core/jackson-annotations/2.21/b1bc1868bf02dc0bd6c7836257a036a331005309/jackson-annotations-2.21.jar --module core.main/core.Main
+set -euo pipefail
+
+PROJECT_DIR=${0:A:h}
+cd "$PROJECT_DIR"
+
+# Всё до "--" -> опции renderdoccmd, всё после -> аргументы игры.
+RDOC_ARGS=()
+GAME_ARGS=()
+while (( $# )); do
+    if [[ $1 == -- ]]; then
+        shift
+        GAME_ARGS=("$@")
+        break
+    fi
+    RDOC_ARGS+=("$1")
+    shift
+done
+
+CAPTURE_DIR=${CAPTURE_DIR:-$PROJECT_DIR/tmp/renderdoc}
+mkdir -p "$CAPTURE_DIR"
+
+# Шаблон имени захвата по умолчанию, если пользователь не передал свой -c.
+has_capture_file=false
+for arg in "${RDOC_ARGS[@]}"; do
+    [[ $arg == -c || $arg == --capture-file || $arg == --capture-file=* ]] && has_capture_file=true
+done
+if [[ $has_capture_file == false ]]; then
+    RDOC_ARGS+=(--capture-file "$CAPTURE_DIR/frame")
+fi
+
+JAVA_BIN=${JAVA_BIN:-}
+if [[ -z $JAVA_BIN ]]; then
+    if [[ -n ${JAVA_HOME:-} && -x $JAVA_HOME/bin/java ]]; then
+        JAVA_BIN=${JAVA_HOME%/}/bin/java
+    elif (( $+commands[java] )); then
+        JAVA_BIN=${commands[java]}
+    else
+        JAVA_BIN=/usr/lib/jvm/default/bin/java
+    fi
+fi
+
+# RenderDoc собран только с xlib/XCB (без Wayland). Если GLFW выберет
+# Wayland-бэкенд, RenderDoc падает в eglCreatePlatformWindowSurface.
+# Поэтому запускаем игру через X11 (XWayland): Window.java смотрит на
+# XDG_SESSION_TYPE, а GLFW дополнительно не видит WAYLAND_DISPLAY.
+if [[ -z "${DISPLAY:-}" ]]; then
+    print -u2 "RenderDoc не поддерживает Wayland, а DISPLAY (X11/XWayland) не задан"
+    exit 1
+fi
+
+# Собираем свежие классы и распакованные нативы (build/natives).
+# stdout -> stderr, чтобы DRY_RUN печатал ровно одну строку команды.
+./gradlew -q classes extractNatives >&2
+
+# Временный init-скрипт Gradle: печатает пути runtimeClasspath.
+INIT_DIR=$(mktemp -d)
+INIT_SCRIPT=$INIT_DIR/init.gradle.kts
+trap 'rm -rf "$INIT_DIR"' EXIT
+
+cat > "$INIT_SCRIPT" <<'EOF'
+gradle.rootProject {
+    tasks.register("printRenderdocCp") {
+        doLast {
+            val cp = configurations.getByName("runtimeClasspath").files
+            val (natives, modules) = cp.partition { it.name.contains("natives") }
+            println("RDOC_MODULES=" + modules.joinToString(java.io.File.pathSeparator) { it.absolutePath })
+            println("RDOC_NATIVES=" + natives.joinToString(java.io.File.pathSeparator) { it.absolutePath })
+        }
+    }
+}
+EOF
+
+CP_OUT=$(./gradlew -q --init-script "$INIT_SCRIPT" printRenderdocCp)
+MODULES=$(print -r -- "$CP_OUT" | sed -n 's/^RDOC_MODULES=//p')
+NATIVES=$(print -r -- "$CP_OUT" | sed -n 's/^RDOC_NATIVES=//p')
+
+if [[ -z "$MODULES" ]]; then
+    print -u2 "Не удалось получить module path (runtimeClasspath) от Gradle"
+    exit 1
+fi
+if [[ -z "$NATIVES" ]]; then
+    print -u2 "Не удалось получить пути нативных библиотек от Gradle"
+    exit 1
+fi
+
+MODULE_PATH="$PROJECT_DIR/build/classes/java/main:$MODULES"
+
+CMD=(
+    env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11
+    renderdoccmd capture
+    --opt-hook-children --wait-for-exit --working-dir "$PROJECT_DIR"
+    "${RDOC_ARGS[@]}"
+    "$JAVA_BIN"
+    --enable-native-access=org.lwjgl
+    --enable-native-access=org.lwjgl.opengl
+    --enable-native-access=core.main
+    -XX:-OmitStackTraceInFastThrow
+    --module-path "$MODULE_PATH"
+    --patch-module "core.main=$PROJECT_DIR/build/resources/main"
+    -Dfile.encoding=UTF-8
+    -Duser.country=RU -Duser.language=ru -Duser.variant
+    -Dorg.lwjgl.librarypath="$PROJECT_DIR/build/natives"
+    -ea:core...
+    -cp "$NATIVES"
+    --module core.main/core.Main
+    "${GAME_ARGS[@]}"
+)
+
+if [[ ${DRY_RUN:-0} != 0 ]]; then
+    print -r -- "${(q)CMD[@]}"
+    exit 0
+fi
+
+print -u2 "RenderDoc: захваты -> $CAPTURE_DIR (F12 в окне игры)"
+rm -rf "$INIT_DIR"
+trap - EXIT
+exec "${CMD[@]}"

@@ -8,10 +8,14 @@ import core.gen.Uniforms;
 import core.util.Disposable;
 
 import java.io.IOException;
+import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
-import java.nio.IntBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -19,7 +23,6 @@ import java.util.ArrayList;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.Nullable;
-import org.lwjgl.BufferUtils;
 
 import static org.lwjgl.opengl.GL46.*;
 
@@ -50,15 +53,19 @@ public final class TempMapGpuHost implements Disposable {
     public static final float SOLAR_FLUX_DEFAULT = 13000f;
     public static final float PRESSURE_GRAD_DEFAULT = 0.5f * DT_DEFAULT;
 
+    private static final VarHandle INT_LE =
+            MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN)
+                    .withInvokeExactBehavior();
+
     public record ThermalConsts(float buoyancyK, float gravityStrength, float damping,
                                 float velocityDiffusion, float velocityCutoff,
                                 float condSky, float condGround,
                                 float coreTemp, float spaceTemp,
                                 float condScale, float capacityScale,
-                                int useCooling, int useAtmos, float atmosRate,
-                                int useRad, float radRate, float radTRef4,
-                                int useSolar, float solarFlux,
-                                int noVelDiffusion) {
+                                boolean useCooling, boolean useAtmos, float atmosRate,
+                                boolean useRad, float radRate, float radTRef4,
+                                boolean useSolar, float solarFlux,
+                                boolean noVelDiffusion) {
         public ThermalConsts(float buoyancyK, float gravityStrength, float damping,
                              float velocityDiffusion, float velocityCutoff,
                              float condSky, float condGround,
@@ -66,11 +73,11 @@ public final class TempMapGpuHost implements Disposable {
             this(buoyancyK, gravityStrength, damping, velocityDiffusion, velocityCutoff,
                     condSky, condGround, coreTemp, spaceTemp,
                     CONDUCTIVITY_SCALE_DEFAULT, CAPACITY_SCALE_DEFAULT,
-                    1, 1, 0.000001f / 2f,
-                    1, RADIATIVE_RATE_DEFAULT,
+                    true, true, 0.000001f / 2f,
+                    true, RADIATIVE_RATE_DEFAULT,
                     RADIATIVE_T_REF_DEFAULT * RADIATIVE_T_REF_DEFAULT
                             * RADIATIVE_T_REF_DEFAULT * RADIATIVE_T_REF_DEFAULT,
-                    1, SOLAR_FLUX_DEFAULT, 0);
+                    true, SOLAR_FLUX_DEFAULT, false);
         }
 
         public static final ThermalConsts DEFAULTS = new ThermalConsts(
@@ -100,10 +107,6 @@ public final class TempMapGpuHost implements Disposable {
     private boolean inited;
 
     private boolean resident;
-
-    public int fullUploads;
-    public int fullDownloads;
-    public long subUploadBytes;
 
     int hazeSsbo, hazeHoldSsbo, hazePackSsbo;
 
@@ -151,13 +154,12 @@ public final class TempMapGpuHost implements Disposable {
     private int readbackPending;
     private int failedReadbacks;
 
-    private FloatBuffer uploadFloatBuf;
-    private IntBuffer uploadIntBuf;
-    private IntBuffer oneIntBuf;
+    private Arena uploadArena;
+    private MemorySegment uploadFloatBuf;
+    private MemorySegment uploadIntBuf;
 
     Shader thermalBuoyancy, prePressure, sor, pressureGradient, advection, hazeEma, hazeMedium;
     private final ArrayList<Shader> kernels = new ArrayList<>();
-    private boolean shadersLoaded;
 
     public static long bufferBytes(int w, int h) {
         return 4L * w * h;
@@ -216,15 +218,20 @@ public final class TempMapGpuHost implements Disposable {
         readbackPending = 0;
         failedReadbacks = 0;
 
-        uploadFloatBuf = BufferUtils.createFloatBuffer(n);
-        uploadIntBuf = BufferUtils.createIntBuffer(n);
-        oneIntBuf = BufferUtils.createIntBuffer(1);
+        uploadArena = Arena.ofShared();
+        uploadFloatBuf = uploadArena.allocate(ValueLayout.JAVA_FLOAT, n);
+        uploadIntBuf = uploadArena.allocate(ValueLayout.JAVA_INT, n);
 
         inited = true;
         resident = false;
-        fullUploads = 0;
-        fullDownloads = 0;
-        subUploadBytes = 0;
+
+        thermalBuoyancy = loadKernel("thermalBuoyancy");
+        prePressure = loadKernel("prePressure");
+        sor = loadKernel("sor");
+        pressureGradient = loadKernel("pressureGradient");
+        advection = loadKernel("advection");
+        hazeEma = loadKernel("hazeEma");
+        hazeMedium = loadKernel("hazeMedium");
     }
 
     private static int createSsbo(String name, long bytes, int usage) {
@@ -310,12 +317,6 @@ public final class TempMapGpuHost implements Disposable {
         }
     }
 
-    private static void checkLen(int[] a, int n, String name) {
-        if (a == null || a.length != n) {
-            throw new IllegalArgumentException(name + " must have length W*H=" + n);
-        }
-    }
-
     public void uploadStatic(long[] solidBits, long[] maskBits, short[] cond, short[] cap, long[] surfBits, int @Nullable [] surfacesY) {
         requireInited();
         checkBitsLen(solidBits, n, "solidBits");
@@ -353,21 +354,14 @@ public final class TempMapGpuHost implements Disposable {
         subBytes(sunFactorSsbo, sunFactor);
     }
 
-    public void uploadOpticsWords(int byteWordIdx, int emisWord, int albedoWord) {
-        requireInited();
-        putIntAt(emisSsbo, byteWordIdx, emisWord);
-        putIntAt(albedoSsbo, byteWordIdx, albedoWord);
-        subUploadBytes += 2L * 4L;
-    }
-
     public void uploadTemps(float[] temps) {
         requireInited();
         checkLen(temps, n, "temps");
         subFloat(tInSsbo, temps);
     }
 
-    public void uploadDynamic(float[] temps, @Nullable float[] vx, @Nullable float[] vy,
-                              @Nullable float[] density, @Nullable float[] divergence) {
+    public void uploadDynamic(float[] temps, float @Nullable [] vx, float @Nullable [] vy,
+                              float @Nullable [] density, float @Nullable [] divergence) {
         requireInited();
         checkLen(temps, n, "temps");
         if (vx != null) {
@@ -404,7 +398,6 @@ public final class TempMapGpuHost implements Disposable {
         } else {
             fillFloat(divSsbo, 0f);
         }
-        fullUploads++;
         resident = true;
     }
 
@@ -430,40 +423,112 @@ public final class TempMapGpuHost implements Disposable {
                 continue;
             }
             int len = runEnd - runStart + 1;
-            uploadFloatBuf.clear();
-            for (int i = runStart; i <= runEnd; i++) {
-                uploadFloatBuf.put(curTemps[i]);
-            }
-            uploadFloatBuf.flip();
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, tInSsbo);
-            glBufferSubData(GL_SHADER_STORAGE_BUFFER, (long) runStart * 4L, uploadFloatBuf);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-            subUploadBytes += (long) len * 4L;
+            MemorySegment.copy(curTemps, runStart, uploadFloatBuf, ValueLayout.JAVA_FLOAT, 0, len);
+            subFloatAt(tInSsbo, (long) runStart * 4L, uploadFloatBuf.asSlice(0, (long) len * Float.BYTES));
             runStart = id;
             runEnd = id;
         }
     }
 
-    public void uploadStaticCell(int bitWordIdx, int byteWordIdx, int halfWordIdx,
-                                 int solidWord, int maskWord, int emisWord, int albedoWord,
-                                 int condWord, int capWord, int surfWord) {
-        requireInited();
-        putIntAt(solidSsbo, bitWordIdx, solidWord);
-        putIntAt(maskSsbo, bitWordIdx, maskWord);
-        putIntAt(condSsbo, halfWordIdx, condWord);
-        putIntAt(capSsbo, halfWordIdx, capWord);
-        putIntAt(surfSsbo, bitWordIdx, surfWord);
-        putIntAt(emisSsbo, byteWordIdx, emisWord);
-        putIntAt(albedoSsbo, byteWordIdx, albedoWord);
-        subUploadBytes += 7L * 4L;
+    private static final int STATIC_UPLOAD_CHUNK_WORDS = 16_384;
+
+    @FunctionalInterface
+    private interface WordPacker {
+        int pack(int wordIdx);
     }
 
-    private void putIntAt(int ssbo, int idx, int v) {
-        oneIntBuf.clear();
-        oneIntBuf.put(v).flip();
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-        glBufferSubData(GL_SHADER_STORAGE_BUFFER, (long) idx * 4L, oneIntBuf);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    private static int bitWord(long[] bits, int wordIdx) {
+        return (int) (bits[wordIdx >>> 1] >>> ((wordIdx & 1) << 5));
+    }
+
+    private static int shortWord(short[] values, int wordIdx) {
+        int base = wordIdx << 1;
+        int v = values[base] & 0xFFFF;
+        if (base + 1 < values.length) {
+            v |= (values[base + 1] & 0xFFFF) << 16;
+        }
+        return v;
+    }
+
+    private static int byteWord(byte[] values, int wordIdx) {
+        int base = wordIdx << 2;
+        if (base + 3 < values.length) {
+            return (int) INT_LE.get(values, base);
+        }
+        // хвост: одна из 1..3 веток реально нужна
+        int v = values[base] & 0xFF;
+        if (base + 1 < values.length) v |= (values[base + 1] & 0xFF) << 8;
+        if (base + 2 < values.length) v |= (values[base + 2] & 0xFF) << 16;
+        if (base + 3 < values.length) v |= (values[base + 3] & 0xFF) << 24;
+        return v;
+    }
+
+    /**
+     * Uploads all static properties for sorted, unique dirty cell indices, batching
+     * consecutive packed words into ranges and skipping shared words between adjacent cells.
+     */
+    public void uploadStaticCells(int[] dirtyCells, int count,
+                                  long[] solidBits, long[] maskBits, long[] surfBits,
+                                  short[] cond, short[] cap, byte[] emis, byte[] albedo) {
+        requireInited();
+        if (count <= 0) {
+            return;
+        }
+        uploadWordRuns(solidSsbo, dirtyCells, count, 5, wordIdx -> bitWord(solidBits, wordIdx));
+        uploadWordRuns(maskSsbo, dirtyCells, count, 5, wordIdx -> bitWord(maskBits, wordIdx));
+        uploadWordRuns(condSsbo, dirtyCells, count, 1, wordIdx -> shortWord(cond, wordIdx));
+        uploadWordRuns(capSsbo, dirtyCells, count, 1, wordIdx -> shortWord(cap, wordIdx));
+        uploadWordRuns(surfSsbo, dirtyCells, count, 5, wordIdx -> bitWord(surfBits, wordIdx));
+        uploadWordRuns(emisSsbo, dirtyCells, count, 2, wordIdx -> byteWord(emis, wordIdx));
+        uploadWordRuns(albedoSsbo, dirtyCells, count, 2, wordIdx -> byteWord(albedo, wordIdx));
+    }
+
+    private void uploadWordRuns(int ssbo, int[] dirtyCells, int count, int shift, WordPacker packer) {
+        MemorySegment scratch = uploadIntBuf;
+        boolean bound = false;
+        int runStart = -1;
+        int runLength = 0;
+        int prevWord = -1;
+        for (int k = 0; k < count; k++) {
+            int wordIdx = dirtyCells[k] >>> shift;
+            if (wordIdx == prevWord) {
+                continue;
+            }
+            if (runStart >= 0 && (wordIdx != prevWord + 1 || runLength >= STATIC_UPLOAD_CHUNK_WORDS)) {
+                if (!OpenGL.DSA && !bound) {
+                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+                    bound = true;
+                }
+                uploadWordChunk(ssbo, runStart, scratch, runLength);
+                runStart = -1;
+                runLength = 0;
+            }
+            if (runStart < 0) {
+                runStart = wordIdx;
+            }
+            scratch.setAtIndex(ValueLayout.JAVA_INT, runLength++, packer.pack(wordIdx));
+            prevWord = wordIdx;
+        }
+        if (runLength > 0) {
+            if (!OpenGL.DSA && !bound) {
+                glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+                bound = true;
+            }
+            uploadWordChunk(ssbo, runStart, scratch, runLength);
+        }
+        if (bound) {
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        }
+    }
+
+    private void uploadWordChunk(int ssbo, int startWord, MemorySegment data, int wordCount) {
+        long offset = (long) startWord * 4L;
+        long size = (long) wordCount * 4L;
+        if (OpenGL.DSA) {
+            nglNamedBufferSubData(ssbo, offset, size, data.address());
+        } else {
+            nglBufferSubData(GL_SHADER_STORAGE_BUFFER, offset, size, data.address());
+        }
     }
 
     public void downloadCurrent(float[] temps, float[] vx, float[] vy) {
@@ -474,33 +539,36 @@ public final class TempMapGpuHost implements Disposable {
         getFloat(tInSsbo, temps);
         getFloat(vxInSsbo, vx);
         getFloat(vyInSsbo, vy);
-        fullDownloads++;
     }
 
     public void downloadDensity(float[] density) {
         requireInited();
         checkLen(density, n, "density");
         getFloat(densitySsbo, density);
-        fullDownloads++;
     }
 
     private void fillFloat(int ssbo, float value) {
-        uploadFloatBuf.clear();
         for (int i = 0; i < n; i++) {
-            uploadFloatBuf.put(value);
+            uploadFloatBuf.setAtIndex(ValueLayout.JAVA_FLOAT, i, value);
         }
-        uploadFloatBuf.flip();
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, uploadFloatBuf);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        subFloatAt(ssbo, 0L, uploadFloatBuf);
     }
 
     private void subFloat(int ssbo, float[] rowMajor) {
-        uploadFloatBuf.clear();
-        uploadFloatBuf.put(rowMajor).flip();
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, uploadFloatBuf);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        MemorySegment.copy(rowMajor, 0, uploadFloatBuf, ValueLayout.JAVA_FLOAT, 0, rowMajor.length);
+        subFloatAt(ssbo, 0L, uploadFloatBuf.asSlice(0, (long) rowMajor.length * Float.BYTES));
+    }
+
+    private static void subFloatAt(int ssbo, long offset, MemorySegment data) {
+        long size = data.byteSize();
+        long address = data.address();
+        if (OpenGL.DSA) {
+            nglNamedBufferSubData(ssbo, offset, size, address);
+        } else {
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+            nglBufferSubData(GL_SHADER_STORAGE_BUFFER, offset, size, address);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        }
     }
 
     private static void checkBitsLen(long[] bits, int bitCount, String name) {
@@ -511,28 +579,18 @@ public final class TempMapGpuHost implements Disposable {
 
     private void subBits(int ssbo, long[] bits, int bitCount) {
         int words = (bitCount + 31) >>> 5;
-        uploadIntBuf.clear();
         for (int i = 0; i < words; i++) {
-            uploadIntBuf.put((int) (bits[i >>> 1] >>> ((i & 1) << 5)));
+            uploadIntBuf.setAtIndex(ValueLayout.JAVA_INT, i, bitWord(bits, i));
         }
-        uploadIntBuf.flip();
-        ssboSubData(ssbo, MemorySegment.ofBuffer(uploadIntBuf));
+        ssboSubData(ssbo, uploadIntBuf.asSlice(0, (long) words * 4L));
     }
 
     private void subShorts(int ssbo, short[] rowMajor) {
-        int len = rowMajor.length;
-        int words = (len + 1) >>> 1;
-        uploadIntBuf.clear();
+        int words = (rowMajor.length + 1) >>> 1;
         for (int i = 0; i < words; i++) {
-            int base = i << 1;
-            int v = rowMajor[base] & 0xFFFF;
-            if (base + 1 < len) {
-                v |= (rowMajor[base + 1] & 0xFFFF) << 16;
-            }
-            uploadIntBuf.put(v);
+            uploadIntBuf.setAtIndex(ValueLayout.JAVA_INT, i, shortWord(rowMajor, i));
         }
-        uploadIntBuf.flip();
-        ssboSubData(ssbo, MemorySegment.ofBuffer(uploadFloatBuf));
+        ssboSubData(ssbo, uploadIntBuf.asSlice(0, (long) words * 4L));
     }
 
     private void ssboSubData(int ssbo, MemorySegment ptr) {
@@ -549,25 +607,16 @@ public final class TempMapGpuHost implements Disposable {
     }
 
     private void subBytes(int ssbo, byte[] rowMajor) {
-        int len = rowMajor.length;
-        int words = (len + 3) >>> 2;
-        uploadIntBuf.clear();
+        int words = (rowMajor.length + 3) >>> 2;
         for (int i = 0; i < words; i++) {
-            int base = i << 2;
-            int v = rowMajor[base] & 0xFF;
-            if (base + 1 < len) v |= (rowMajor[base + 1] & 0xFF) << 8;
-            if (base + 2 < len) v |= (rowMajor[base + 2] & 0xFF) << 16;
-            if (base + 3 < len) v |= (rowMajor[base + 3] & 0xFF) << 24;
-            uploadIntBuf.put(v);
+            uploadIntBuf.setAtIndex(ValueLayout.JAVA_INT, i, byteWord(rowMajor, i));
         }
-        uploadIntBuf.flip();
-        ssboSubData(ssbo, MemorySegment.ofBuffer(uploadIntBuf));
+        ssboSubData(ssbo, uploadIntBuf.asSlice(0, (long) words * 4L));
     }
 
     private void subInt(int ssbo, int[] rowMajor) {
-        uploadIntBuf.clear();
-        uploadIntBuf.put(rowMajor).flip();
-        ssboSubData(ssbo, MemorySegment.ofBuffer(uploadIntBuf));
+        MemorySegment.copy(rowMajor, 0, uploadIntBuf, ValueLayout.JAVA_INT, 0, rowMajor.length);
+        ssboSubData(ssbo, uploadIntBuf.asSlice(0, (long) rowMajor.length * 4L));
     }
 
     public void dispatchThermal(Shader shader, float dt, ThermalConsts c) {
@@ -575,10 +624,6 @@ public final class TempMapGpuHost implements Disposable {
     }
 
     public void dispatchThermal(Shader shader, float dt, ThermalConsts c, float coolingSlope) {
-        dispatchThermal(shader, dt, c, coolingSlope, 1);
-    }
-
-    public void dispatchThermal(Shader shader, float dt, ThermalConsts c, float coolingSlope, int solidConduction) {
         requireInited();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Solid, solidSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Mask, maskSsbo);
@@ -605,7 +650,6 @@ public final class TempMapGpuHost implements Disposable {
         shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_coolingSlope, coolingSlope);
         shader.setUniformInt(Uniforms.ThermalBuoyancyShader.u_worldWidth, w);
         shader.setUniformInt(Uniforms.ThermalBuoyancyShader.u_worldHeight, h);
-        shader.setUniformInt(Uniforms.ThermalBuoyancyShader.u_solidConduction, solidConduction);
 
         dispatchKernel(w);
     }
@@ -642,24 +686,32 @@ public final class TempMapGpuHost implements Disposable {
         int srcX0 = spanCopy ? x0 : 0;
         long bytes = spanCopy ? rowBytes * rh : pboRow * rh;
         if (slot.capacityBytes < bytes) {
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
-            glBufferData(GL_PIXEL_PACK_BUFFER, bytes, GL_STREAM_READ);
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            if (OpenGL.DSA) {
+                glNamedBufferData(slot.pbo, bytes, GL_STREAM_READ);
+            } else {
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
+                glBufferData(GL_PIXEL_PACK_BUFFER, bytes, GL_STREAM_READ);
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            }
             slot.capacityBytes = bytes;
         }
-        glBindBuffer(GL_COPY_READ_BUFFER, ssbo);
-        glBindBuffer(GL_COPY_WRITE_BUFFER, slot.pbo);
+        if (!OpenGL.DSA) {
+            glBindBuffer(GL_COPY_READ_BUFFER, ssbo);
+            glBindBuffer(GL_COPY_WRITE_BUFFER, slot.pbo);
+        }
         if (spanCopy) {
-            glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, (long) y0 * rowBytes, 0, bytes);
+            copyBufferRange(ssbo, slot.pbo, (long) y0 * rowBytes, 0, bytes);
         } else {
             for (int r = 0; r < rh; r++) {
                 long srcOff = (long) (y0 + r) * rowBytes + (long) x0 * 4L;
                 long dstOff = (long) r * pboRow;
-                glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, srcOff, dstOff, pboRow);
+                copyBufferRange(ssbo, slot.pbo, srcOff, dstOff, pboRow);
             }
         }
-        glBindBuffer(GL_COPY_READ_BUFFER, 0);
-        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+        if (!OpenGL.DSA) {
+            glBindBuffer(GL_COPY_READ_BUFFER, 0);
+            glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+        }
 
         slot.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         slot.dst = dst;
@@ -677,6 +729,14 @@ public final class TempMapGpuHost implements Disposable {
         readbackNext = (readbackNext + 1) % readbackRing.length;
         readbackPending++;
         return true;
+    }
+
+    private static void copyBufferRange(int src, int dst, long srcOffset, long dstOffset, long size) {
+        if (OpenGL.DSA) {
+            glCopyNamedBufferSubData(src, dst, srcOffset, dstOffset, size);
+        } else {
+            glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, srcOffset, dstOffset, size);
+        }
     }
 
     /** Harvests every signaled readback slot (oldest first) without ever blocking. */
@@ -721,10 +781,14 @@ public final class TempMapGpuHost implements Disposable {
             }
             // Fence signaled, so a plain READ map cannot stall on this copy. Note
             // GL_MAP_UNSYNCHRONIZED_BIT may NOT be combined with GL_MAP_READ_BIT (spec).
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
+            if (!OpenGL.DSA) {
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
+            }
             ByteBuffer mapped = null;
             try {
-                mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, slot.bytes, GL_MAP_READ_BIT, null);
+                mapped = OpenGL.DSA
+                        ? glMapNamedBufferRange(slot.pbo, 0, slot.bytes, GL_MAP_READ_BIT)
+                        : glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, slot.bytes, GL_MAP_READ_BIT, null);
                 if (mapped == null) {
                     failedReadbacks++;
                     slot.capacityBytes = 0;
@@ -746,9 +810,15 @@ public final class TempMapGpuHost implements Disposable {
                 slot.capacityBytes = 0;
             } finally {
                 if (mapped != null) {
-                    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                    if (OpenGL.DSA) {
+                        glUnmapNamedBuffer(slot.pbo);
+                    } else {
+                        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                    }
                 }
-                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                if (!OpenGL.DSA) {
+                    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                }
                 slot.dst = null;
             }
         }
@@ -846,20 +916,6 @@ public final class TempMapGpuHost implements Disposable {
         return densitySsbo;
     }
 
-    public void ensureShaders() {
-        requireInited();
-        if (shadersLoaded) return;
-
-        thermalBuoyancy = loadKernel("thermalBuoyancy");
-        prePressure = loadKernel("prePressure");
-        sor = loadKernel("sor");
-        pressureGradient = loadKernel("pressureGradient");
-        advection = loadKernel("advection");
-        hazeEma = loadKernel("hazeEma");
-        hazeMedium = loadKernel("hazeMedium");
-        shadersLoaded = true;
-    }
-
     static Path shaderFile(String name) {
         return Global.assets.assetsDir().resolve("shaders/compute", name + ".glsl");
     }
@@ -910,15 +966,15 @@ public final class TempMapGpuHost implements Disposable {
         k.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_coolingSlope, coolingSlope);
         k.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_condScale, c.condScale());
         k.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_capacityScale, c.capacityScale());
-        k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_useCooling, c.useCooling());
-        k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_useAtmos, c.useAtmos());
+        k.setUniformBool(Uniforms.ThermalBuoyancyShader.u_useCooling, c.useCooling());
+        k.setUniformBool(Uniforms.ThermalBuoyancyShader.u_useAtmos, c.useAtmos());
         k.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_atmosRate, c.atmosRate());
-        k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_useRad, c.useRad());
+        k.setUniformBool(Uniforms.ThermalBuoyancyShader.u_useRad, c.useRad());
         k.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_radRate, c.radRate());
         k.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_radTRef4, c.radTRef4());
-        k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_useSolar, c.useSolar());
+        k.setUniformBool(Uniforms.ThermalBuoyancyShader.u_useSolar, c.useSolar());
         k.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_solarFlux, c.solarFlux());
-        k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_noVelDiffusion, c.noVelDiffusion());
+        k.setUniformBool(Uniforms.ThermalBuoyancyShader.u_noVelDiffusion, c.noVelDiffusion());
         k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_worldWidth, w);
         k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_worldHeight, h);
         dispatchKernel(w);
@@ -1037,6 +1093,11 @@ public final class TempMapGpuHost implements Disposable {
     }
 
     public void dispose() {
+        if (uploadArena != null) {
+            uploadArena.close();
+            uploadArena = null;
+            uploadIntBuf = null;
+        }
         if (inited) {
             glDeleteBuffers(new int[]{
                     solidSsbo, maskSsbo, tInSsbo, hazeSsbo, hazeHoldSsbo, hazePackSsbo, vxInSsbo, vyInSsbo,
@@ -1072,7 +1133,6 @@ public final class TempMapGpuHost implements Disposable {
             kernels.clear();
             inited = false;
             resident = false;
-            shadersLoaded = false;
             thermalBuoyancy = prePressure = sor = pressureGradient = advection = hazeEma = hazeMedium = null;
         }
     }

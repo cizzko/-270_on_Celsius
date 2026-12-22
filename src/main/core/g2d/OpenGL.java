@@ -127,6 +127,19 @@ public final class OpenGL {
         }
     }
 
+    public static void setBufferData(int array, int target, long byteSize, int usage) {
+        if (DSA) {
+            glNamedBufferData(array, byteSize, usage);
+        } else {
+            int tempVao = ensureElementArrayBinding(target);
+            int prev = glGetInteger(bufferBindingQuery(target));
+            glBindBuffer(target, array);
+            glBufferData(target, byteSize, usage);
+            glBindBuffer(target, prev);
+            releaseTempVao(tempVao);
+        }
+    }
+
     public static void bufferSubData(int vbo, int target, long byteOffset, long byteSize, MemorySegment segment) {
         MemorySegment slice = segment.asSlice(byteOffset, byteSize);
         long nativeAddress = slice.address();

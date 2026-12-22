@@ -1,5 +1,8 @@
 package core.World;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -14,6 +17,7 @@ import core.World.Weather.Sun;
 import core.World.WorldGenerator.Biomes;
 import core.WorldPart;
 import core.content.blocks.Block;
+import core.g2d.GpuTimer;
 import core.g2d.Shader;
 import core.gen.Bindings;
 import core.gen.Uniforms;
@@ -24,6 +28,7 @@ import core.util.BatchScope;
 import core.util.Config;
 import core.util.Disposable;
 import core.util.FixedBitset;
+import core.util.ScopeProfiler;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.Nullable;
@@ -99,7 +104,7 @@ public final class TemperatureMap implements Disposable {
     static long[] surfProp;
 
     static boolean useHeadlessBlockCache = false;
-    public static final Int2ObjectOpenHashMap<Block> headlessBlockById = new Int2ObjectOpenHashMap<>();
+    public static @Nullable Int2ObjectOpenHashMap<Block> headlessBlockById;
 
     private static @Nullable TempMapGpuHost gpuHost;
     private static boolean gpuStaticDirty = true;
@@ -210,12 +215,12 @@ public final class TemperatureMap implements Disposable {
     // the CPU temps mirror; wait at most this long, else skip the tick (GPU backlog).
     private static final long READBACK_TICK_WAIT_NS = 10_000_000L;
 
-    private static int WORLD_WIDTH;
-    private static int WORLD_HEIGHT;
-    private static int chunksX;
-    private static int chunksY;
-    private static long[] activeChunks;
+    private static int WORLD_WIDTH, WORLD_HEIGHT;
+    private static int chunksX, chunksY;
+    /** Метки для следующего тика; сюда пишут и воркеры, и внешние потоки. */
     private static long[] nextActiveChunks;
+    /** Снимок меток, забранный из nextActiveChunks в начале тика (только тик-поток). */
+    private static long[] capturedChunks;
     private static int[] activeChunkIndices;
     private static volatile int activeChunkCount = 0;
 
@@ -316,28 +321,6 @@ public final class TemperatureMap implements Disposable {
                 refreshPropsCell(x, y, world.getBlock(x, y));
             }
         }
-
-//        int total = 550;
-//        long delta = 0;
-//        int w = 0;
-//        var scope = new BatchScope(world.genPool);
-//        for (int i = 0; i < total; i++) {
-//            long a = System.nanoTime();
-//            if (i % 2 == 0) {
-//                Debug.saveTemp("Temp" + w, scope);
-//                w++;
-//            }
-//            update(scope);
-//            System.out.println((System.nanoTime() - a) / 1_000_000f);
-//            delta += (System.nanoTime() - a);
-//        }
-//
-//        double numb = (double) delta / total / 1_000_000f;
-//        System.out.println(numb + " | " + (1000 / numb));
-//
-//        Debug.saveTemp("Temp", scope);
-//        Debug.saveWindForce("Power", scope);
-//        Debug.saveWindDirection("Dir", scope);
     }
 
     public static void init() {
@@ -373,9 +356,13 @@ public final class TemperatureMap implements Disposable {
         chunksX = (WORLD_WIDTH + chunkSize - 1) >> chunkShift;
         chunksY = (WORLD_HEIGHT + chunkSize - 1) >> chunkShift;
         int chunkCount = chunksX * chunksY;
+        if (chunksX > 0x7FFF || chunksY > 0xFFFF) {
+            throw new IllegalStateException("Chunk grid " + chunksX + "x" + chunksY
+                    + " does not fit packed chunk coordinates (cx << 16 | cy): reduce chunkShift or world size");
+        }
 
-        activeChunks = FixedBitset.createBitSet(chunkCount);
         nextActiveChunks = FixedBitset.createBitSet(chunkCount);
+        capturedChunks = FixedBitset.createBitSet(chunkCount);
         activeChunkIndices = new int[chunkCount];
         activeChunkCount = 0;
         snapPrimed = false;
@@ -397,7 +384,7 @@ public final class TemperatureMap implements Disposable {
                             host.cancelReadbacks();
                         }
                     } catch (Exception e) {
-                        Application.log.error(e);
+                        log.error("", e);
                     }
                 };
                 if (!renderThread.isRenderThread()) {
@@ -408,7 +395,7 @@ public final class TemperatureMap implements Disposable {
                     cancel.run();
                 }
             } catch (Exception e) {
-                Application.log.error(e);
+                log.error("", e);
             }
         }
     }
@@ -431,7 +418,7 @@ public final class TemperatureMap implements Disposable {
                 try {
                     gpuMode = Boolean.TRUE.equals(renderThread.submitAndWait(TemperatureMap::initGpu));
                 } catch (Exception e) {
-                    Application.log.error(e);
+                    log.error("", e);
                 }
             }
         }
@@ -453,7 +440,7 @@ public final class TemperatureMap implements Disposable {
                 Thread t = new Thread(r, "TemperatureMap-Update-" + threadId.getAndIncrement());
                 t.setDaemon(true);
                 t.setUncaughtExceptionHandler((thread, e) -> {
-                    Application.log.error(e);
+                    log.error("", e);
                 });
                 return t;
             }
@@ -475,6 +462,7 @@ public final class TemperatureMap implements Disposable {
 
     private static void runTick(BatchScope scope) {
         long tickStartNs = System.nanoTime();
+        long profTick = ScopeProfiler.begin();
         if (tickWindowResetPending) {
             tickWindowResetPending = false;
             accumTicks = 0;
@@ -485,10 +473,11 @@ public final class TemperatureMap implements Disposable {
         } catch (Exception e) {
             // A tick exception must not kill the render thread (GPU mode runs ticks as
             // queue tasks) nor silently cancel the fixed-rate schedule (CPU mode).
-            Application.log.error(e);
+            log.error("", e);
         }
         long tickEndNs = System.nanoTime();
         lastTickDurationSeconds = (tickEndNs - tickStartNs) / 1_000_000_000.0;
+        ScopeProfiler.end("cpu.tickTotal", profTick);
         accumTicks++;
         long elapsedNs = tickEndNs - lastSwapNs;
         if (elapsedNs >= 1_000_000_000L) {
@@ -503,6 +492,9 @@ public final class TemperatureMap implements Disposable {
             block = Block.AIR;
         }
         if (useHeadlessBlockCache) {
+            if (headlessBlockById == null) {
+                headlessBlockById = new Int2ObjectOpenHashMap<>();
+            }
             headlessBlockById.put(block.id, block);
         }
         refreshPropsCell(x, y, block);
@@ -516,7 +508,7 @@ public final class TemperatureMap implements Disposable {
     }
 
     static Block resolveBlock(int x, int y) {
-        if (useHeadlessBlockCache) {
+        if (useHeadlessBlockCache && headlessBlockById != null) {
             int id = Short.toUnsignedInt(world.tiles[world.pos2index(x, y)]);
             Block cached = headlessBlockById.get(id);
             if (cached != null) {
@@ -554,6 +546,8 @@ public final class TemperatureMap implements Disposable {
         gpuStaticDirtyIdx[gpuStaticDirtyCount++] = idx;
     }
 
+    // region Кодировки
+
     private static byte toPercentByte(float percent) {
         return (byte) Math.clamp(Math.round(percent), 0, 255);
     }
@@ -570,30 +564,6 @@ public final class TemperatureMap implements Disposable {
         return Byte.toUnsignedInt(value) / 255f;
     }
 
-    private static int packByteWord(byte[] a, int wordIdx) {
-        int base = wordIdx << 2;
-        int v = a[base] & 0xFF;
-        if (base + 1 < a.length) {
-            v |= (a[base + 1] & 0xFF) << 8;
-        }
-        if (base + 2 < a.length) {
-            v |= (a[base + 2] & 0xFF) << 16;
-        }
-        if (base + 3 < a.length) {
-            v |= (a[base + 3] & 0xFF) << 24;
-        }
-        return v;
-    }
-
-    private static int packShortWord(short[] a, int wordIdx) {
-        int base = wordIdx << 1;
-        int v = a[base] & 0xFFFF;
-        if (base + 1 < a.length) {
-            v |= (a[base + 1] & 0xFFFF) << 16;
-        }
-        return v;
-    }
-
     private static short capacityUnits(float thermalCapacity) {
         if (thermalCapacity > 0f) {
             int units = Math.round(thermalCapacity);
@@ -601,6 +571,8 @@ public final class TemperatureMap implements Disposable {
         }
         return (short) FALLBACK_CAPACITY_UNITS;
     }
+
+    // endregion
 
     static void refreshPropsCell(int x, int y, Block block) {
         int idx = pos2index(x, y);
@@ -637,12 +609,18 @@ public final class TemperatureMap implements Disposable {
     }
 
     static float faceConductanceRaw(float kA, float capA, float kB, float capB) {
+        if (kA <= 0f || kB <= 0f) {
+            return 0f;
+        }
         float rawK = CONDUCTIVITY_SCALE * (kA + kB) * 0.5f;
         float maxK = 0.25f * Math.min(capA, capB) / DT;
         return Math.min(rawK, maxK);
     }
 
     static float faceConductance(float condA, float capA, float condB, float capB) {
+        if (condA <= 0f || condB <= 0f) {
+            return 0f;
+        }
         float rawK = (condA + condB) * 0.5f;
         float maxK = 0.25f * Math.min(capA, capB) / DT;
         return Math.min(rawK, maxK);
@@ -650,13 +628,12 @@ public final class TemperatureMap implements Disposable {
 
     static void recomputeSunFactors() {
         float effectiveWidth = WORLD_WIDTH - COPY_SIZE;
-        float twoPi = 2.0f * (float) Math.PI;
         for (int x = 0; x < WORLD_WIDTH; x++) {
-            float deltaX = (float) (Sun.globalTime - x);
-            float angle = (deltaX / effectiveWidth) * twoPi;
-            float cosAngle = (float) Math.cos(angle);
-            float angleFactor = (float) Math.acos(cosAngle) / (float) Math.PI;
-            sunFactorW[x] = toNormalizedByte(1.0f - angleFactor);
+            // acos(cos θ) — треугольная волна, поэтому без тригонометрии:
+            // 1 - acos(cos θ)/π = 2·|frac(θ/2π) - 0.5|, а θ/2π = deltaX / effectiveWidth.
+            double u = (Sun.globalTime - x) / effectiveWidth;
+            u -= Math.floor(u);
+            sunFactorW[x] = toNormalizedByte((float) Math.abs(1.0 - 2.0 * u));
         }
         TempMapGpuHost host = gpuHost;
         if (host != null && host.isInited()) {
@@ -665,11 +642,19 @@ public final class TemperatureMap implements Disposable {
     }
 
     public static void markChunkActive(int cx, int cy) {
-        cx = (cx + chunksX) % chunksX;
+        if (chunksX <= 0 || chunksY <= 0) {
+            return;
+        }
+        cx %= chunksX;
+        if (cx < 0) {
+            cx += chunksX;
+        }
         if (cy >= 0 && cy < chunksY) {
             int idx = cx * chunksY + cy;
             // Вызывается параллельно воркерами BatchScope: обычный setBit там теряет соседние биты одного слова.
             // Проверка до атомарной установки отсекает повторные метки уже активного чанка в горячем цикле.
+            // Гонка «проверил true, а prepare успел забрать бит» безвредна: чанк и так попадёт в текущий тик,
+            // а его собственная симуляция выставит метку заново, если активность сохранится.
             if (!FixedBitset.isSet(nextActiveChunks, idx)) {
                 FixedBitset.setBitAtomic(nextActiveChunks, idx);
             }
@@ -677,51 +662,120 @@ public final class TemperatureMap implements Disposable {
     }
 
     public static void markAreaActive(int x, int y, int radiusBlocks) {
-        int minCx = (wrapX(x - radiusBlocks) >> chunkShift);
-        int maxCx = (wrapX(x + radiusBlocks) >> chunkShift);
+        if (chunksX <= 0 || chunksY <= 0 || WORLD_WIDTH <= 0) {
+            return;
+        }
         int minCy = Math.clamp((y - radiusBlocks) >> chunkShift, 0, chunksY - 1);
         int maxCy = Math.clamp((y + radiusBlocks) >> chunkShift, 0, chunksY - 1);
-        if (maxCx < minCx) {
-            for (int cx = 0; cx < chunksX; cx++) {
-                for (int cy = minCy; cy <= maxCy; cy++) {
+
+        int startCol = Math.floorMod(x - radiusBlocks, WORLD_WIDTH);
+        int endCol = Math.floorMod(x + radiusBlocks, WORLD_WIDTH);
+        int startCx = startCol >> chunkShift;
+        int endCx = endCol >> chunkShift;
+        boolean coversWholeRing = (long) radiusBlocks * 2 + 1 >= WORLD_WIDTH;
+        for (int cy = minCy; cy <= maxCy; cy++) {
+            if (coversWholeRing) {
+                for (int cx = 0; cx < chunksX; cx++) {
                     markChunkActive(cx, cy);
                 }
-            }
-        } else {
-            for (int cx = minCx; cx <= maxCx; cx++) {
-                for (int cy = minCy; cy <= maxCy; cy++) {
+            } else if (startCol > endCol) {
+                // Интервал по X пересекает шов мира: [startCx..chunksX) и [0..endCx].
+                for (int cx = startCx; cx < chunksX; cx++) {
+                    markChunkActive(cx, cy);
+                }
+                for (int cx = 0; cx <= endCx; cx++) {
+                    markChunkActive(cx, cy);
+                }
+            } else {
+                for (int cx = startCx; cx <= endCx; cx++) {
                     markChunkActive(cx, cy);
                 }
             }
         }
     }
 
+    /**
+     * Забирает накопленные метки в activeChunkIndices. Слова nextActiveChunks
+     * забираются атомарно, поэтому метка из другого потока, пришедшая во время
+     * подготовки, не теряется: она либо попадёт в этот тик, либо останется
+     * в очищенном слове для следующего.
+     */
     private static void prepareActiveChunks() {
         boolean hasNext = false;
-        for (long word : nextActiveChunks) {
+        for (int wi = 0; wi < nextActiveChunks.length; wi++) {
+            long word = FixedBitset.getAndClearWord(nextActiveChunks, wi);
+            capturedChunks[wi] = word;
             if (word != 0L) {
                 hasNext = true;
-                break;
             }
         }
 
-        if (hasNext) {
-            Arrays.fill(activeChunks, 0L);
-            int count = 0;
-
-            for (int cx = 0; cx < chunksX; cx++) {
-                for (int cy = 0; cy < chunksY; cy++) {
-                    int idx = cx * chunksY + cy;
-                    if (FixedBitset.isSet(nextActiveChunks, idx)) {
-                        if (!FixedBitset.isSet(activeChunks, idx)) {
-                            FixedBitset.setBit(activeChunks, idx);
-                            activeChunkIndices[count++] = (cx << 16) | cy;
-                        }
+        if (!hasNext) {
+            // В CPU-режиме все чанки уснули: следующий тик начнётся только после
+            // внешней метки. Back-буфер последнего активного набора остался
+            // промежуточным снимком (после thermal, до advection) — зеркалим его,
+            // иначе после реактивации swap снова начнёт чередовать два снимка.
+            // В GPU-режиме активность живёт в шейдерах, а набор используется лишь
+            // как оценка области для SOR, поэтому его сохраняем.
+            TempMapGpuHost host = gpuHost;
+            if (host == null || !host.isInited()) {
+                if (tempsNext != null && vxNext != null && vyNext != null) {
+                    for (int i = 0; i < activeChunkCount; i++) {
+                        mirrorChunkToBack(activeChunkIndices[i]);
                     }
                 }
+                activeChunkCount = 0;
             }
-            activeChunkCount = count;
-            Arrays.fill(nextActiveChunks, 0L);
+            return;
+        }
+
+        if (tempsNext != null && vxNext != null && vyNext != null) {
+            // Выпавшие чанки больше не пишутся в back-буфер, а swap чередовал бы
+            // два исторических снимка. Зеркалим их, чтобы оба буфера совпали.
+            for (int i = 0; i < activeChunkCount; i++) {
+                int packed = activeChunkIndices[i];
+                int idx = (packed >> 16) * chunksY + (packed & 0xFFFF);
+                if (!FixedBitset.isSet(capturedChunks, idx)) {
+                    mirrorChunkToBack(packed);
+                }
+            }
+        }
+
+        int chunkCount = chunksX * chunksY;
+        int count = 0;
+        for (int wi = 0; wi < capturedChunks.length; wi++) {
+            long word = capturedChunks[wi];
+            int base = wi << 6;
+            while (word != 0L) {
+                int bit = Long.numberOfTrailingZeros(word);
+                word &= word - 1;
+                int idx = base + bit;
+                if (idx < chunkCount) {
+                    activeChunkIndices[count++] = ((idx / chunksY) << 16) | (idx % chunksY);
+                }
+            }
+        }
+        activeChunkCount = count;
+        Arrays.fill(capturedChunks, 0L);
+    }
+
+    /** Копирует чанк из текущего буфера в back-буфер, чтобы swap не чередовал старые снимки. */
+    private static void mirrorChunkToBack(int packedChunk) {
+        int cx = packedChunk >> 16;
+        int cy = packedChunk & 0xFFFF;
+        int startX = cx << chunkShift;
+        int endX = Math.min(WORLD_WIDTH, (cx + 1) << chunkShift);
+        int startY = cy << chunkShift;
+        int endY = Math.min(WORLD_HEIGHT, (cy + 1) << chunkShift);
+        int width = endX - startX;
+        if (width <= 0) {
+            return;
+        }
+        for (int y = startY; y < endY; y++) {
+            int row = y * WORLD_WIDTH + startX;
+            System.arraycopy(temps, row, tempsNext, row, width);
+            System.arraycopy(vx, row, vxNext, row, width);
+            System.arraycopy(vy, row, vyNext, row, width);
         }
     }
 
@@ -731,6 +785,9 @@ public final class TemperatureMap implements Disposable {
     }
 
     static float getFaceConductance(Block blockA, Block blockB) {
+        if (blockA.thermalConductivity <= 0f || blockB.thermalConductivity <= 0f) {
+            return 0f;
+        }
         float rawK = CONDUCTIVITY_SCALE * (blockA.thermalConductivity + blockB.thermalConductivity) * 0.5f;
         float maxK = 0.25f * Math.min(blockCapacity(blockA), blockCapacity(blockB)) / DT;
         return Math.min(rawK, maxK);
@@ -845,13 +902,22 @@ public final class TemperatureMap implements Disposable {
             TempMapGpuHost host = gpuHost;
             if (host != null) {
                 gpuTickStartNs = frameStartNanos;
-                if (host.isInited() && !host.pollReadbacks(READBACK_TICK_WAIT_NS)) {
-                    // Previous viewport readback still in flight behind a deep GPU queue.
-                    // Harvesting it after this tick's entity pass/flush would overwrite the
-                    // CPU mirror (and mis-base the flush) with a pre-delta snapshot, so skip
-                    // the whole tick before anything is consumed; the next scheduled tick
-                    // retries once the fence signals.
-                    return;
+                if (host.isInited()) {
+                    long prof = ScopeProfiler.begin();
+                    boolean readbacksReady;
+                    try {
+                        readbacksReady = host.pollReadbacks(READBACK_TICK_WAIT_NS);
+                    } finally {
+                        ScopeProfiler.end("cpu.pollReadbacks", prof);
+                    }
+                    if (!readbacksReady) {
+                        // Previous viewport readback still in flight behind a deep GPU queue.
+                        // Harvesting it after this tick's entity pass/flush would overwrite the
+                        // CPU mirror (and mis-base the flush) with a pre-delta snapshot, so skip
+                        // the whole tick before anything is consumed; the next scheduled tick
+                        // retries once the fence signals.
+                        return;
+                    }
                 }
             }
         }
@@ -859,8 +925,19 @@ public final class TemperatureMap implements Disposable {
         // Single entity pass, after the harvest above in GPU mode: entities read a fresh
         // CPU mirror and their delta is applied exactly once per tick (also on the
         // gpuTick()-failure CPU fallthrough below).
-        updateLivingEntity();
-        prepareActiveChunks();
+        long profEntities = ScopeProfiler.begin();
+        try {
+            updateLivingEntity();
+        } finally {
+            ScopeProfiler.end("cpu.entities", profEntities);
+        }
+
+        long profChunks = ScopeProfiler.begin();
+        try {
+            prepareActiveChunks();
+        } finally {
+            ScopeProfiler.end("cpu.prepareChunks", profChunks);
+        }
         if (activeChunkCount == 0) {
             avgFrameTimeNs = 0f;
             consecutiveGoodFrames = 0;
@@ -871,7 +948,12 @@ public final class TemperatureMap implements Disposable {
         TempMapGpuHost host = gpuHost;
         if (host != null) {
             if (host.isInited()) {
-                flushGpuTempDirty(host);
+                long prof = ScopeProfiler.begin();
+                try {
+                    flushGpuTempDirty(host);
+                } finally {
+                    ScopeProfiler.end("cpu.flushTempDirty", prof);
+                }
             } else {
                 gpuTempDirtyCount = 0;
                 gpuStaticDirtyCount = 0;
@@ -881,9 +963,20 @@ public final class TemperatureMap implements Disposable {
                 return;
             }
 
-            syncGpuDensityIfStale();
+            long prof = ScopeProfiler.begin();
+            try {
+                syncGpuDensityIfStale();
+            } finally {
+                ScopeProfiler.end("cpu.syncDensity", prof);
+            }
         }
         ensureCpuFallbackBuffers();
+
+        // CPU solve: either the fallback after a failed GPU tick or the whole tick in CPU
+        // mode. No try/finally: an exception aborts the tick anyway (runTick catches it)
+        // and only this sample is lost; cpu.tickTotal still records the attempt.
+        String simulateScope = host != null ? "cpu.simulateFallback" : "cpu.simulate";
+        long profSimulate = ScopeProfiler.begin();
 
         int shift = chunkShift;
         int mask = (1 << shift) - 1;
@@ -1413,6 +1506,7 @@ public final class TemperatureMap implements Disposable {
         swapTemps();
         swapVx();
         swapVy();
+        ScopeProfiler.end(simulateScope, profSimulate);
 
         long frameTime = System.nanoTime() - frameStartNanos;
         avgFrameTimeNs = avgFrameTimeNs * 0.9f + frameTime * 0.1f;
@@ -1437,39 +1531,83 @@ public final class TemperatureMap implements Disposable {
         if (host == null || !host.isInited()) {
             return false;
         }
+        long profTick = ScopeProfiler.begin();
         try {
-            host.ensureShaders();
+            // Harvest timer queries issued on previous ticks before reusing their slots.
+            long profPoll = ScopeProfiler.begin();
+            try {
+                GpuTimer.prepare();
+                GpuTimer.poll();
+            } finally {
+                ScopeProfiler.end("cpu.pollQueries", profPoll);
+            }
+
+            long prof;
             if (gpuStaticDirty) {
-                uploadGpuStatic(host);
+                prof = ScopeProfiler.begin();
+                try {
+                    uploadGpuStatic(host);
+                } finally {
+                    ScopeProfiler.end("cpu.uploadStatic", prof);
+                }
                 gpuStaticDirty = false;
                 gpuStaticDirtyCount = 0;
             } else if (gpuStaticDirtyCount > 0) {
-                flushGpuStaticCells(host);
+                prof = ScopeProfiler.begin();
+                try {
+                    flushGpuStaticCells(host);
+                } finally {
+                    ScopeProfiler.end("cpu.flushStaticCells", prof);
+                }
             }
             if (!host.isResident()) {
-                host.uploadDynamic(temps, vx, vy, density, divergence);
+                prof = ScopeProfiler.begin();
+                try {
+                    host.uploadDynamic(temps, vx, vy, density, divergence);
+                } finally {
+                    ScopeProfiler.end("cpu.uploadDynamic", prof);
+                }
             }
-            recomputeSunFactors();
+            prof = ScopeProfiler.begin();
+            try {
+                recomputeSunFactors();
+            } finally {
+                ScopeProfiler.end("cpu.sunFactors", prof);
+            }
 
             if (HAZE_MODE == HAZE_MODE_MEDIUM) {
-                host.dispatchHazeMedium(host.hazeMedium, HAZE_DELTA_HOLD, HAZE_AGE_MAX, frameCounter & 3, HAZE_PREV_OFFSET, HAZE_PREV_SCALE);
+                long profHaze = ScopeProfiler.begin();
+                try {
+                    GpuTimer.begin("gpu.hazeMedium");
+                    host.dispatchHazeMedium(host.hazeMedium, HAZE_DELTA_HOLD, HAZE_AGE_MAX, frameCounter & 3, HAZE_PREV_OFFSET, HAZE_PREV_SCALE);
+                } finally {
+                    GpuTimer.end();
+                    ScopeProfiler.end("cpu.hazeMedium", profHaze);
+                }
             }
 
-            host.dispatchThermalK(host.thermalBuoyancy, DT,
-                    new TempMapGpuHost.ThermalConsts(BUOYANCY_K, USE_GRAVITY ? GRAVITY_STRENGTH : 0f,
-                            DAMPING, DISABLE_VELOCITY_DIFFUSION ? 0f : VELOCITY_DIFFUSION,
-                            VELOCITY_CUTOFF, COND_SKY, COND_GROUND, 0f, SPACE_TEMP,
-                            CONDUCTIVITY_SCALE, CAPACITY_SCALE,
-                            USE_COOLING ? 1 : 0,
-                            USE_ATMOSPHERIC_COOLING ? 1 : 0,
-                            ATMOSPHERIC_COOLING_RATE / (WORLD_HEIGHT / 1000.0f),
-                            USE_RADIATIVE_COOLING ? 1 : 0,
-                            RADIATIVE_COOLING_RATE,
-                            RADIATIVE_T_REF * RADIATIVE_T_REF * RADIATIVE_T_REF * RADIATIVE_T_REF,
-                            USE_SOLAR_HEATING ? 1 : 0,
-                            SOLAR_FLUX,
-                            DISABLE_VELOCITY_DIFFUSION ? 1 : 0),
-                    COOLING_SLOPE, 1);
+            long profThermal = ScopeProfiler.begin();
+            try {
+                GpuTimer.begin("gpu.thermal");
+                host.dispatchThermalK(host.thermalBuoyancy, DT,
+                        new TempMapGpuHost.ThermalConsts(BUOYANCY_K, USE_GRAVITY ? GRAVITY_STRENGTH : 0f,
+                                DAMPING, DISABLE_VELOCITY_DIFFUSION ? 0f : VELOCITY_DIFFUSION,
+                                VELOCITY_CUTOFF, COND_SKY, COND_GROUND, 0f, SPACE_TEMP,
+                                CONDUCTIVITY_SCALE, CAPACITY_SCALE,
+                                USE_COOLING,
+                                USE_ATMOSPHERIC_COOLING,
+                                ATMOSPHERIC_COOLING_RATE / (WORLD_HEIGHT / 1000.0f),
+                                USE_RADIATIVE_COOLING,
+                                RADIATIVE_COOLING_RATE,
+                                RADIATIVE_T_REF * RADIATIVE_T_REF * RADIATIVE_T_REF * RADIATIVE_T_REF,
+                                USE_SOLAR_HEATING,
+                                SOLAR_FLUX,
+                                DISABLE_VELOCITY_DIFFUSION),
+                        COOLING_SLOPE, 1);
+            } finally {
+                GpuTimer.end();
+                ScopeProfiler.end("cpu.thermal", profThermal);
+            }
 
             host.swap();
 
@@ -1478,17 +1616,34 @@ public final class TemperatureMap implements Disposable {
             host.swap();
 
             if (HAZE_MODE == HAZE_MODE_HIGH) {
-                host.dispatchHazeEma(host.hazeEma, (float) (1.0 - Math.exp(-DT / HAZE_TAU_SECONDS)), HAZE_VAR_CLAMP, HAZE_HOLD_SIGMA, HAZE_HOLD_TICKS);
+                long profHaze = ScopeProfiler.begin();
+                try {
+                    GpuTimer.begin("gpu.hazeEma");
+                    host.dispatchHazeEma(host.hazeEma, (float) (1.0 - Math.exp(-DT / HAZE_TAU_SECONDS)), HAZE_VAR_CLAMP, HAZE_HOLD_SIGMA, HAZE_HOLD_TICKS);
+                } finally {
+                    GpuTimer.end();
+                    ScopeProfiler.end("cpu.hazeEma", profHaze);
+                }
             }
 
             if (GPU_FULL_READBACK) {
-                ensureCpuMirrorBuffers();
-                host.downloadCurrent(temps, vx, vy);
-                host.cancelReadbacks();
-                viewportSyncTick = -1;
-                gpuDensityStale = true;
-                gpuTempDirtyCount = 0;
-                publishTempSnapshotLazy();
+                long profReadback = ScopeProfiler.begin();
+                try {
+                    ensureCpuMirrorBuffers();
+                    host.downloadCurrent(temps, vx, vy);
+                    host.cancelReadbacks();
+                    viewportSyncTick = -1;
+                    gpuDensityStale = true;
+                    gpuTempDirtyCount = 0;
+                } finally {
+                    ScopeProfiler.end("cpu.fullReadback", profReadback);
+                }
+                long profPublish = ScopeProfiler.begin();
+                try {
+                    publishTempSnapshotLazy();
+                } finally {
+                    ScopeProfiler.end("cpu.publishSnapshot", profPublish);
+                }
             }
             long frameTime = System.nanoTime() - gpuTickStartNs;
             avgFrameTimeNs = avgFrameTimeNs * 0.9f + frameTime * 0.1f;
@@ -1496,6 +1651,8 @@ public final class TemperatureMap implements Disposable {
         } catch (Exception e) {
             log.error("", e);
             return false;
+        } finally {
+            ScopeProfiler.end("cpu.gpuTick", profTick);
         }
     }
 
@@ -1538,7 +1695,7 @@ public final class TemperatureMap implements Disposable {
             try {
                 syncViewportOnRenderThread(host, clampedX, clampedY, clampedW, clampedH, tick, dst, w, dstOffset);
             } catch (Exception e) {
-                Application.log.error(e);
+                log.error("", e);
             }
         });
     }
@@ -1550,14 +1707,26 @@ public final class TemperatureMap implements Disposable {
         }
         if (x == viewportSyncX && y == viewportSyncY && rw == viewportSyncW && rh == viewportSyncH
                 && tick == viewportSyncTick) {
-            host.pollReadbacks();
+            long prof = ScopeProfiler.begin();
+            try {
+                host.pollReadbacks();
+            } finally {
+                ScopeProfiler.end("cpu.viewportPoll", prof);
+            }
             if (host.failedReadbackCount() != viewportSyncFailures) {
                 // Harvest failed and was dropped: force a reissue next frame.
                 viewportSyncTick = -1;
             }
             return;
         }
-        if (host.readbackTempRegion(x, y, rw, rh, dst, stride, dstOffset)) {
+        long profReadback = ScopeProfiler.begin();
+        boolean queued;
+        try {
+            queued = host.readbackTempRegion(x, y, rw, rh, dst, stride, dstOffset);
+        } finally {
+            ScopeProfiler.end("cpu.viewportReadback", profReadback);
+        }
+        if (queued) {
             viewportSyncTick = tick;
             viewportSyncX = x;
             viewportSyncY = y;
@@ -1572,27 +1741,27 @@ public final class TemperatureMap implements Disposable {
     private static void flushGpuStaticCells(TempMapGpuHost host) {
         int count = gpuStaticDirtyCount;
         gpuStaticDirtyCount = 0;
+        if (count <= 0) {
+            return;
+        }
         int cells = WORLD_WIDTH * WORLD_HEIGHT;
+        int[] idx = gpuStaticDirtyIdx;
+        java.util.Arrays.sort(idx, 0, count);
+        int uniq = 0;
         for (int k = 0; k < count; k++) {
-            int idx = gpuStaticDirtyIdx[k];
-            if (idx < 0 || idx >= cells) {
+            int cell = idx[k];
+            if (cell < 0 || cell >= cells) {
                 continue;
             }
-            int byteWordIdx = idx >>> 2;
-            int bitWordIdx = idx >>> 5;
-            int halfWordIdx = idx >>> 1;
-            int bitShift = (bitWordIdx & 1) << 5;
-            int solidWord = (int) (blockSolid[bitWordIdx >>> 1] >>> bitShift);
-            int maskWord = (int) (boundaryMask[bitWordIdx >>> 1] >>> bitShift);
-            int surfWord = (int) (surfProp[bitWordIdx >>> 1] >>> bitShift);
-            host.uploadStaticCell(bitWordIdx, byteWordIdx, halfWordIdx,
-                    solidWord, maskWord,
-                    packByteWord(emisProp, byteWordIdx),
-                    packByteWord(albedoProp, byteWordIdx),
-                    packShortWord(condRawProp, halfWordIdx),
-                    packShortWord(capProp, halfWordIdx),
-                    surfWord);
+            if (uniq == 0 || idx[uniq - 1] != cell) {
+                idx[uniq++] = cell;
+            }
         }
+        if (uniq == 0) {
+            return;
+        }
+        host.uploadStaticCells(idx, uniq, blockSolid, boundaryMask, surfProp,
+                condRawProp, capProp, emisProp, albedoProp);
     }
 
     static void flushGpuTempDirty(TempMapGpuHost host) {
@@ -1645,10 +1814,19 @@ public final class TemperatureMap implements Disposable {
 
     private static void runGpuPressureAndAdvection(TempMapGpuHost host) {
         TempMapGpuHost.PressureConsts pc = TempMapGpuHost.PressureConsts.current();
-        host.dispatchPrePressureK(host.prePressure, pc);
+        long prof = ScopeProfiler.begin();
+        try {
+            GpuTimer.begin("gpu.prePressure");
+            host.dispatchPrePressureK(host.prePressure, pc);
+        } finally {
+            GpuTimer.end();
+            ScopeProfiler.end("cpu.prePressure", prof);
+        }
         int activeDiameter = estimateActiveDiameter();
         int iterations = adaptiveIterations(Math.max(activeDiameter, 64));
-        {
+        prof = ScopeProfiler.begin();
+        try {
+            GpuTimer.begin("gpu.sor");
             Shader sor = host.sor;
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.SorShader.Mask, host.maskSsbo);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.SorShader.Density, host.densitySsbo);
@@ -1666,18 +1844,36 @@ public final class TemperatureMap implements Disposable {
                 sor.setUniformInt(Uniforms.SorShader.u_offset, 1);
                 host.dispatchKernel(host.w);
             }
+        } finally {
+            GpuTimer.end();
+            ScopeProfiler.end("cpu.sor", prof);
         }
-        host.dispatchGradientK(host.pressureGradient, DT, PRESSURE_GRAD);
+        prof = ScopeProfiler.begin();
+        try {
+            GpuTimer.begin("gpu.pressureGradient");
+            host.dispatchGradientK(host.pressureGradient, DT, PRESSURE_GRAD);
+        } finally {
+            GpuTimer.end();
+            ScopeProfiler.end("cpu.pressureGradient", prof);
+        }
         host.swapVxVy();
-        host.dispatchAdvectionK(host.advection, DT);
+        prof = ScopeProfiler.begin();
+        try {
+            GpuTimer.begin("gpu.advection");
+            host.dispatchAdvectionK(host.advection, DT);
+        } finally {
+            GpuTimer.end();
+            ScopeProfiler.end("cpu.advection", prof);
+        }
     }
 
     private static int estimateActiveDiameter() {
-        if (activeChunkCount == 0) {
+        int chunkCount = activeChunkCount;
+        if (chunkCount == 0) {
             return 64;
         }
         int minCx = chunksX, maxCx = -1, minCy = chunksY, maxCy = -1;
-        for (int i = 0; i < activeChunkCount; i++) {
+        for (int i = 0; i < chunkCount; i++) {
             int packed = activeChunkIndices[i];
             int cx = packed >> 16;
             int cy = packed & 0xFFFF;
@@ -1692,9 +1888,6 @@ public final class TemperatureMap implements Disposable {
 
     private static void ensureCpuMirrorBuffers() {
         int length = WORLD_WIDTH * WORLD_HEIGHT;
-        if (length <= 0) {
-            return;
-        }
         if (vx == null) {
             vx = new float[length];
         }
@@ -1712,18 +1905,16 @@ public final class TemperatureMap implements Disposable {
 
     private static void ensureCpuFallbackBuffers() {
         ensureCpuMirrorBuffers();
-        int length = WORLD_WIDTH * WORLD_HEIGHT;
-        if (length <= 0) {
-            return;
-        }
+        // Back-буферы инициализируем копией фронта: чанки, которые ни разу не
+        // участвовали в тике, иначе чередовали бы валидный снимок с нулями.
         if (tempsNext == null) {
-            tempsNext = new float[length];
+            tempsNext = temps.clone();
         }
         if (vxNext == null) {
-            vxNext = new float[length];
+            vxNext = vx.clone();
         }
         if (vyNext == null) {
-            vyNext = new float[length];
+            vyNext = vy.clone();
         }
     }
 
@@ -1735,10 +1926,10 @@ public final class TemperatureMap implements Disposable {
             return true;
         }
         disposeGpu();
+        TempMapGpuHost host = null;
         try {
-            TempMapGpuHost host = new TempMapGpuHost();
+            host = new TempMapGpuHost();
             host.init(WORLD_WIDTH, WORLD_HEIGHT);
-            host.ensureShaders();
             gpuHost = host;
             gpuStaticDirty = true;
             gpuTempDirtyCount = 0;
@@ -1746,7 +1937,14 @@ public final class TemperatureMap implements Disposable {
             gpuDensityStale = false;
             return true;
         } catch (Exception e) {
-            Application.log.error(e);
+            log.error("", e);
+            if (host != null) {
+                try {
+                    host.dispose();
+                } catch (Exception de) {
+                    log.error("", de);
+                }
+            }
             gpuHost = null;
             return false;
         }
@@ -1758,10 +1956,13 @@ public final class TemperatureMap implements Disposable {
             try {
                 gpuHost.dispose();
             } catch (Exception e) {
-                Application.log.error(e);
+                log.error("", e);
             }
             gpuHost = null;
         }
+        // Runs on the render thread: drop timer queries left over from the old world so
+        // their results are not attributed to the next one.
+        GpuTimer.reset();
     }
 
     private static void swapTemps() {
@@ -1921,7 +2122,7 @@ public final class TemperatureMap implements Disposable {
             ensureCpuMirrorBuffers();
             host.downloadDensity(density);
         } catch (Exception e) {
-            Application.log.error(e);
+            log.error("", e);
         }
         gpuDensityStale = false;
     }
@@ -1948,7 +2149,12 @@ public final class TemperatureMap implements Disposable {
         if (!world.inBounds(x, y)) {
             return;
         }
-        temps[pos2index(x, y)] += temp;
+        int idx = pos2index(x, y);
+        temps[idx] += temp;
+        if (tempsNext != null) {
+            // Пишем и в back-буфер: иначе значение из фронта выбрасывается при swap.
+            tempsNext[idx] += temp;
+        }
         queueGpuTempCell(x, y);
         markAreaActive(x, y, 1);
     }
@@ -1957,7 +2163,11 @@ public final class TemperatureMap implements Disposable {
         if (!world.inBounds(x, y)) {
             return;
         }
-        temps[pos2index(x, y)] = temp;
+        int idx = pos2index(x, y);
+        temps[idx] = temp;
+        if (tempsNext != null) {
+            tempsNext[idx] = temp;
+        }
         queueGpuTempCell(x, y);
         markAreaActive(x, y, 1);
     }
@@ -1977,7 +2187,7 @@ public final class TemperatureMap implements Disposable {
             try {
                 renderThread.submitAndWait(TemperatureMap::disposeGpu);
             } catch (Exception e) {
-                Application.log.error(e);
+                log.error("", e);
             }
         }
     }
@@ -2045,6 +2255,13 @@ public final class TemperatureMap implements Disposable {
 
     public static void setUseHeadlessBlockCache(boolean v) {
         useHeadlessBlockCache = v;
+        if (v) {
+            if (headlessBlockById == null) {
+                headlessBlockById = new Int2ObjectOpenHashMap<>();
+            }
+        } else {
+            headlessBlockById = null;
+        }
     }
 
     public static float[] getTemps() {

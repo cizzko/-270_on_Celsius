@@ -13,6 +13,7 @@ import core.content.entity.LivingEntity;
 import core.content.items.Item;
 import core.g2d.Fill;
 import core.g2d.Font;
+import core.g2d.GpuTimer;
 import core.g2d.Render;
 import core.g2d.StackfulRender;
 import core.graphic.Color;
@@ -91,6 +92,8 @@ public class Debug {
         }
         setDebugValue(() -> "UpdateFPS: " + app.fps());
         setDebugValue(() -> "RenderFPS: " + renderThread.fps());
+        setDebugValue(() -> "Frame P99: update " + FLOATS.format(app.frameP99Ms())
+                + " ms, render " + FLOATS.format(renderThread.frameP99Ms()) + " ms");
 
         if (debugLevel < 2) {
             return;
@@ -319,6 +322,18 @@ public class Debug {
         if (hotkeyPressed(GLFW_KEY_F3, GLFW_KEY_F)) {
             frameHistogram = !frameHistogram;
         }
+        // Строгий порядок F3 -> D: D это ещё и клавиша движения, при ходьбе дамп
+        // не должен переключаться от нажатия F3 с зажатой D.
+        if (input.pressed(GLFW_KEY_F3) && input.justPressed(GLFW_KEY_D)) {
+            ScopeProfiler.toggle();
+            if (ScopeProfiler.isEnabled()) {
+                GpuTimer.resetDropped();
+            }
+        }
+        if (ScopeProfiler.isEnabled() && hotkeyPressed(GLFW_KEY_F3, GLFW_KEY_R)) {
+            ScopeProfiler.reset();
+            GpuTimer.resetDropped();
+        }
     }
 
     // TODO нужны комбинации клавиш на уровне InputHandler
@@ -434,12 +449,14 @@ public class Debug {
         float bx = 0;
         float by = input.viewportHeight() - font.lineHeight();
         var list = debugValues;
+        float maxValueWidth = 0;
         {
             float y = by;
             for (var debugValue : list) {
                 String value = debugValue.get();
                 if (value == null) continue;
                 float textWidth = textWidth(font, value);
+                maxValueWidth = Math.max(maxValueWidth, textWidth);
                 Fill.rect(bx, y, textWidth, font.lineHeight(), debugTextBackColor);
                 y -= font.lineHeight();
             }
@@ -451,12 +468,149 @@ public class Debug {
             by -= font.lineHeight();
         }
 
+        if (debugLevel >= 2 && ScopeProfiler.isEnabled()) {
+            drawProfilerDump(by, maxValueWidth);
+        }
+
         if (debugLevel > 2 && frameHistogram) {
             float width = 200;
             float height = 100;
             renderFrameTimeGraph(input.viewportWidth() - width, input.viewportHeight() - height, width, height);
         }
         StackfulRender.blending(Render.BLENDING_NORMAL);
+    }
+
+    /// Дамп ScopeProfiler столбиками: NAME | MIN | AVG | MAX | CALLS (ns).
+    /// Записи сгруппированы по имени прохода (cpu.* и gpu.* идут подряд), группы
+    /// отсортированы по max: сверху самые тяжёлые. Рисуется отдельной панелью справа;
+    /// если она пересекается по X со строками debug-значений, начинается под ними
+    /// ({@code valuesBottom}).
+    static void drawProfilerDump(float valuesBottom, float valuesWidth) {
+        var rows = ScopeProfiler.groupedSnapshot();
+        var font = Styles.DEBUG_TEXT.font;
+        int color = Styles.DEBUG_TEXT.color.rgba8888();
+        float line = font.lineHeight();
+        float pad = Math.max(12f, textWidth(font, "   "));
+
+        String[] header = {"NAME", "MIN(ns)", "AVG(ns)", "MAX(ns)", "CALLS"};
+        float[] widths = new float[header.length];
+        for (int i = 0; i < header.length; i++) {
+            widths[i] = textWidth(font, header[i]);
+        }
+        for (var row : rows) {
+            widths[0] = Math.max(widths[0], textWidth(font, row.name()));
+            widths[1] = Math.max(widths[1], textWidth(font, Long.toString(row.minNs())));
+            widths[2] = Math.max(widths[2], textWidth(font, Long.toString(row.avgNs())));
+            widths[3] = Math.max(widths[3], textWidth(font, Long.toString(row.maxNs())));
+            widths[4] = Math.max(widths[4], textWidth(font, Long.toString(row.calls())));
+        }
+        float[] xs = new float[header.length];
+        xs[0] = 0;
+        for (int i = 1; i < xs.length; i++) {
+            xs[i] = xs[i - 1] + widths[i - 1] + pad;
+        }
+        float totalWidth = xs[xs.length - 1] + widths[widths.length - 1];
+
+        float maxPanelWidth = input.viewportWidth() - 16f;
+        if (totalWidth > maxPanelWidth) {
+            // Сжимаем колонку имени, чтобы числовые столбцы не уехали за экран.
+            widths[0] = Math.max(textWidth(font, "NAME"), widths[0] - (totalWidth - maxPanelWidth));
+            for (int i = 1; i < xs.length; i++) {
+                xs[i] = xs[i - 1] + widths[i - 1] + pad;
+            }
+            totalWidth = xs[xs.length - 1] + widths[widths.length - 1];
+        }
+
+        float x0 = Math.max(0f, input.viewportWidth() - totalWidth - 8f);
+        float y = input.viewportHeight() - line;
+        if (debugLevel > 2 && frameHistogram) {
+            // Не перекрываем график кадров (200x100 в правом верхнем углу).
+            y -= 100f + line;
+        }
+        if (x0 <= valuesWidth + 4f) {
+            // Панель пересекается по X со строками debug-значений: уходим под них.
+            y = Math.min(y, valuesBottom);
+        }
+        if (y < 0) {
+            return;
+        }
+        drawProfilerRow(font, color, x0, y, line, totalWidth, header, xs, widths);
+        y -= line;
+
+        long dropped = GpuTimer.droppedSamples();
+        if (dropped > 0 && y >= 0) {
+            // Счётчик дропов держим у шапки: он не должен уезжать в обрезку.
+            Fill.rect(x0, y, totalWidth, line, debugTextBackColor);
+            drawTextUncached(font, x0, y, "dropped GPU queries: " + dropped, color);
+            y -= line;
+        }
+
+        if (y < 0) {
+            return;
+        }
+        // Строка на y занимает [y, y + line], поэтому y сам ещё помещается.
+        int capacity = (int) (y / line) + 1;
+        int visible;
+        if (rows.size() <= capacity) {
+            visible = rows.size();
+        } else {
+            // Reserve the last fitting line for the "... N more" indicator and cut on a
+            // group boundary: a cpu.*/gpu.* pair is never split by truncation.
+            int maxRows = capacity - 1;
+            visible = 0;
+            while (visible < maxRows && visible < rows.size()) {
+                String key = ScopeProfiler.groupKey(rows.get(visible).name());
+                int end = visible;
+                while (end < rows.size() && ScopeProfiler.groupKey(rows.get(end).name()).equals(key)) {
+                    end++;
+                }
+                if (end > maxRows) {
+                    break;
+                }
+                visible = end;
+            }
+        }
+        for (int i = 0; i < visible; i++) {
+            var row = rows.get(i);
+            drawProfilerRow(font, color, x0, y, line, totalWidth,
+                    new String[]{fitText(font, row.name(), widths[0]), Long.toString(row.minNs()),
+                            Long.toString(row.avgNs()), Long.toString(row.maxNs()),
+                            Long.toString(row.calls())},
+                    xs, widths);
+            y -= line;
+        }
+        int hidden = rows.size() - visible;
+        if (hidden > 0) {
+            drawProfilerRow(font, color, x0, y, line, totalWidth,
+                    new String[]{"... " + hidden + " more", "", "", "", ""}, xs, widths);
+        }
+    }
+
+    /// Обрезает строку с "..." так, чтобы она влезла в maxWidth (шрифт пропорциональный).
+    static String fitText(Font font, String text, float maxWidth) {
+        if (textWidth(font, text) <= maxWidth) {
+            return text;
+        }
+        String ellipsis = "...";
+        float ellipsisWidth = textWidth(font, ellipsis);
+        int end = text.length();
+        while (end > 0 && textWidth(font, text.substring(0, end)) + ellipsisWidth > maxWidth) {
+            end--;
+        }
+        return text.substring(0, end) + ellipsis;
+    }
+
+    private static void drawProfilerRow(Font font, int color, float x0, float y, float line,
+                                        float totalWidth, String[] cells, float[] xs, float[] widths) {
+        Fill.rect(x0, y, totalWidth, line, debugTextBackColor);
+        for (int i = 0; i < cells.length; i++) {
+            float x = x0 + xs[i];
+            if (i > 0) {
+                // Числовые столбцы прижимаем вправо, имя метода оставляем слева.
+                x += widths[i] - textWidth(font, cells[i]);
+            }
+            drawTextUncached(font, x, y, cells[i], color);
+        }
     }
 
     static float textWidth(Font font, String text) {

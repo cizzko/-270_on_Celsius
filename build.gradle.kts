@@ -342,3 +342,27 @@ tasks.test {
         events("passed")
     }
 }
+
+tasks.register<JavaExec>("precisionBenchmark") {
+    group = "verification"
+    description = "GPU benchmark: float vs precise float vs double arithmetic throughput"
+    dependsOn(tasks.classes, tasks.named("compileToolsJava"))
+    classpath = sourceSets["main"].runtimeClasspath + sourceSets["tools"].output
+    mainClass = "core.tool.PrecisionBenchmark"
+    workingDir = rootDir
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+}
+
+tasks.register<JavaExec>("runTemperatureDebug") {
+    group = "verification"
+    description = "Headless TemperatureMap debug visualization (1000x1000 world, 2000 ticks, every 3rd tick -> mp4)"
+    dependsOn(tasks.classes)
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass = "core.World.TemperatureMapDebug"
+    workingDir = rootDir
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+    val debugArgs = providers.gradleProperty("debugArgs").orNull
+    if (!debugArgs.isNullOrBlank()) {
+        args(debugArgs.trim().split(Regex("\\s+")))
+    }
+}

@@ -5,8 +5,9 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.SerializerProvider;
+import core.Global;
 import core.Time;
-import core.World.Creatures.Player.Inventory.Inventory;
+import core.content.entity.comp.InventoryComponent;
 import core.g2d.Atlas;
 import core.graphic.GuiDrawing;
 import core.content.ItemGrid;
@@ -49,7 +50,7 @@ public class FactoryEntity extends BaseBlockEntity<Factory> {
                 if (outputStored[i] == null) {
                     continue;
                 }
-                if (Inventory.addItemStack(outputStored[i])) {
+                if (Global.player.addItem(outputStored[i]) != InventoryComponent.TransitionResult.FAILED) {
                     outputStored[i] = null;
                     break;
                 }

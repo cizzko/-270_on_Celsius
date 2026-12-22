@@ -61,6 +61,12 @@ public class FixedBitset {
         long _ = (long)LONG_ARRAY_ELEMENT.getAndBitwiseOr(bits, idx, 1L << i);
     }
 
+    /// Атомарно забирает слово и очищает его. Бит, выставленный после этого вызова, остаётся в слове.
+    public static long getAndClearWord(long[] bits, int wordIndex) {
+        Objects.checkIndex(wordIndex, bits.length);
+        return (long) LONG_ARRAY_ELEMENT.getAndSet(bits, wordIndex, 0L);
+    }
+
     public static void unsetBit(long[] bits, int i) {
         int idx = wordIndex(i);
         Objects.checkIndex(idx, bits.length);

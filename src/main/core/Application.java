@@ -110,12 +110,14 @@ public class Application {
     private long prevSwapTime;
     private long frameCounterTime;
     private int fps, fpsMeasurement;
+    private float frameP99Ms;
 
     {
         prevFrameTime = prevSwapTime = frameCounterTime = System.nanoTime();
     }
 
     public final FrameTimeProfiler profiler = new FrameTimeProfiler(50);
+    private final FrameTimeProfiler frameP99Profiler = new FrameTimeProfiler(600);
 
     protected void updateTime() {
         long now = System.nanoTime();
@@ -124,6 +126,7 @@ public class Application {
         prevFrameTime = now;
 
         profiler.addFrameTime(deltaTime);
+        frameP99Profiler.addFrameTime(deltaTime);
         Time.delta = Math.clamp(deltaTime * Time.ONE_SECOND, 0.0001f, Time.ONE_SECOND / 10f);
 
         if (now - frameCounterTime >= 1e9f) {
@@ -131,6 +134,7 @@ public class Application {
 
             fps = fpsMeasurement;
             fpsMeasurement = 0;
+            frameP99Ms = frameP99Profiler.p99Ms();
         }
 
         fpsMeasurement++;
@@ -159,6 +163,10 @@ public class Application {
 
     public final int fps() {
         return fps;
+    }
+
+    public final float frameP99Ms() {
+        return frameP99Ms;
     }
 
     public static void open(String uri) {

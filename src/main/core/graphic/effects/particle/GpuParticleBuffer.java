@@ -28,19 +28,17 @@ public final class GpuParticleBuffer implements Disposable {
         this.quadVbo = OpenGL.createBuffer();
         this.instanceVbo = OpenGL.createBuffer();
 
-        OpenGL.bindBuffer(GL_ARRAY_BUFFER, quadVbo);
         try (var larena = Arena.ofConfined()) {
             var quad = larena.allocateFrom(ValueLayout.JAVA_FLOAT,
                     0f, 0f,
                     1f, 0f,
                     0f, 1f,
                     1f, 1f);
-            glBufferData(GL_ARRAY_BUFFER, quad.asByteBuffer(), GL_STATIC_DRAW);
+            OpenGL.setBufferData(quadVbo, GL_ARRAY_BUFFER, quad, GL_STATIC_DRAW);
         }
 
-        OpenGL.bindBuffer(GL_ARRAY_BUFFER, instanceVbo);
-        glBufferData(GL_ARRAY_BUFFER, (long) maxInstances * floatStride * Float.BYTES, GL_DYNAMIC_DRAW);
-        OpenGL.bindBuffer(GL_ARRAY_BUFFER, 0);
+        OpenGL.setBufferData(instanceVbo, GL_ARRAY_BUFFER,
+                (long) maxInstances * floatStride * Float.BYTES, GL_DYNAMIC_DRAW);
     }
 
     public void setupInstanceAttribs(VertexFormat format) {
