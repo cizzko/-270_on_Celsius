@@ -1,11 +1,13 @@
 package core.World;
 
 import core.Global;
+import core.g2d.GpuTimer;
 import core.g2d.OpenGL;
 import core.g2d.Shader;
 import core.gen.Bindings;
 import core.gen.Uniforms;
 import core.util.Disposable;
+import core.util.ScopeProfiler;
 
 import java.io.IOException;
 import java.lang.foreign.Arena;
@@ -24,10 +26,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.Nullable;
 
+import static core.Global.*;
+import static core.World.TemperatureMap.*;
 import static org.lwjgl.opengl.GL46.*;
 
-public final class TempMapGpuHost implements Disposable {
-    private static final Logger log = LogManager.getLogger("TempMapGpuHost");
+public final class TherMapGpu implements Disposable {
+    private static final Logger log = LogManager.getLogger("TherMapGpu");
 
     public static final int LOCAL_X = 16;
     public static final int LOCAL_Y = 16;
@@ -122,7 +126,6 @@ public final class TempMapGpuHost implements Disposable {
     int capSsbo;
     int densitySsbo;
     int divSsbo;
-    int surfSsbo;
     int surfacesYSsbo;
     int emisSsbo;
     int albedoSsbo;
@@ -161,6 +164,39 @@ public final class TempMapGpuHost implements Disposable {
     Shader thermalBuoyancy, prePressure, sor, pressureGradient, advection, hazeEma, hazeMedium;
     private final ArrayList<Shader> kernels = new ArrayList<>();
 
+    // GPU-state, ранее живший в TemperatureMap: очередь точечных обновлений
+    // температур/статики, кэш viewport-readback и флаг устаревшей плотности.
+    public static boolean GPU_FULL_READBACK = false;
+
+    private boolean staticDirty = true;
+    private boolean densityStale = false;
+    private int[] tempDirtyIdx = new int[1024];
+    private int tempDirtyCount = 0;
+    private int[] staticDirtyIdx = new int[1024];
+    private int staticDirtyCount = 0;
+    private final Object surfaceDirtyLock = new Object();
+    private int[] surfaceDirtyIdx = new int[1024];
+    private int surfaceDirtyCount = 0;
+
+    private int viewportSyncTick = -1;
+    private int viewportSyncX;
+    private int viewportSyncY;
+    private int viewportSyncW;
+    private int viewportSyncH;
+    private int viewportSyncFailures;
+
+    // Область рендера haze: пишет главный поток (HeatHazePost.updateCpu), читает тик на render thread.
+    private final Object hazeRegionLock = new Object();
+    private int hazeRegionX;
+    private int hazeRegionY;
+    private int hazeRegionWidth;
+    private int hazeRegionHeight;
+    private boolean hazeRegionSet;
+
+    // At tick start, harvest the pending viewport readback before entity heat/flush reads
+    // the CPU temps mirror; wait at most this long, else skip the tick (GPU backlog).
+    private static final long READBACK_TICK_WAIT_NS = 10_000_000L;
+
     public static long bufferBytes(int w, int h) {
         return 4L * w * h;
     }
@@ -180,6 +216,8 @@ public final class TempMapGpuHost implements Disposable {
         this.w = w;
         this.h = h;
         this.n = w * h;
+        inited = true;
+        resident = false;
         long bytes = bufferBytes(w, h);
         long packedBytes = 4L * ((n + 3) >>> 2);
         long bitBytes = 4L * ((n + 31) >>> 5);
@@ -189,8 +227,7 @@ public final class TempMapGpuHost implements Disposable {
         maskSsbo = createSsbo("maskSsbo", bitBytes, GL_STATIC_DRAW);
         condSsbo = createSsbo("condSsbo", halfBytes, GL_STATIC_DRAW);
         capSsbo = createSsbo("capSsbo", halfBytes, GL_STATIC_DRAW);
-        surfSsbo = createSsbo("surfSsbo", bitBytes, GL_STATIC_DRAW);
-        surfacesYSsbo = createSsbo("surfacesYSsbo", (long) w * 4L, GL_STATIC_DRAW);
+        surfacesYSsbo = createSsbo("surfacesYSsbo", 4L * ((w + 1) >>> 1), GL_STATIC_DRAW);
         emisSsbo = createSsbo("emisSsbo", packedBytes, GL_STATIC_DRAW);
         albedoSsbo = createSsbo("albedoSsbo", packedBytes, GL_STATIC_DRAW);
         sunFactorSsbo = createSsbo("sunFactorSsbo", 4L * ((w + 3) >>> 2), GL_STATIC_DRAW);
@@ -222,9 +259,6 @@ public final class TempMapGpuHost implements Disposable {
         uploadFloatBuf = uploadArena.allocate(ValueLayout.JAVA_FLOAT, n);
         uploadIntBuf = uploadArena.allocate(ValueLayout.JAVA_INT, n);
 
-        inited = true;
-        resident = false;
-
         thermalBuoyancy = loadKernel("thermalBuoyancy");
         prePressure = loadKernel("prePressure");
         sor = loadKernel("sor");
@@ -232,10 +266,39 @@ public final class TempMapGpuHost implements Disposable {
         advection = loadKernel("advection");
         hazeEma = loadKernel("hazeEma");
         hazeMedium = loadKernel("hazeMedium");
+
+        staticDirty = true;
+        densityStale = false;
+        tempDirtyCount = 0;
+        staticDirtyCount = 0;
+        clearSurfaceDirty();
+        viewportSyncTick = -1;
+        viewportSyncFailures = 0;
     }
 
     private static int createSsbo(String name, long bytes, int usage) {
+        // GL error state is sticky and global: discard errors from earlier unrelated
+        // commands so the checks below belong to this allocation.
+        for (int i = 0; ; i++) {
+            int stale = glGetError();
+            if (stale == GL_NO_ERROR) {
+                break;
+            }
+            if (stale == GL_CONTEXT_LOST) {
+                throw new IllegalStateException("OpenGL context lost before SSBO '" + name + "' allocation");
+            }
+            if (i >= 16) {
+                throw new IllegalStateException("Too many stale GL errors before SSBO '" + name + "', last 0x" + Integer.toHexString(stale));
+            }
+        }
         int id = OpenGL.createBuffer();
+        int err = glGetError();
+        if (err != GL_NO_ERROR) {
+            if (id != 0) {
+                glDeleteBuffers(id);
+            }
+            throw new IllegalStateException("SSBO '" + name + "' createBuffer GL error 0x" + Integer.toHexString(err));
+        }
         log.trace("SSBO allocation '{}' {} KiB", name, bytes/1024d);
         if (OpenGL.DSA) {
             glNamedBufferData(id, bytes, usage);
@@ -244,8 +307,9 @@ public final class TempMapGpuHost implements Disposable {
             glBufferData(GL_SHADER_STORAGE_BUFFER, bytes, usage);
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
         }
-        int err = glGetError();
+        err = glGetError();
         if (err != GL_NO_ERROR) {
+            glDeleteBuffers(id);
             throw new IllegalStateException("SSBO " + bytes + " bytes GL error 0x" + Integer.toHexString(err));
         }
         return id;
@@ -295,7 +359,7 @@ public final class TempMapGpuHost implements Disposable {
 
     private void requireInited() {
         if (!inited) {
-            throw new IllegalStateException("TempMapGpuHost.init(w, h) was not called");
+            throw new IllegalStateException("TherMapGpu.init(w, h) was not called");
         }
     }
 
@@ -317,37 +381,35 @@ public final class TempMapGpuHost implements Disposable {
         }
     }
 
-    public void uploadStatic(long[] solidBits, long[] maskBits, short[] cond, short[] cap, long[] surfBits, int @Nullable [] surfacesY) {
+    public void uploadStatic(long[] solidBits, long[] maskBits, short[] cond, short[] cap, short[] surfacesY) {
         requireInited();
         checkBitsLen(solidBits, n, "solidBits");
         checkBitsLen(maskBits, n, "maskBits");
         checkLen(cond, n, "cond");
         checkLen(cap, n, "cap");
-        checkBitsLen(surfBits, n, "surfBits");
+        if (surfacesY.length != w)
+            throw new IllegalArgumentException("surfacesY.length != w");
+
         subBits(solidSsbo, solidBits, n);
         subBits(maskSsbo, maskBits, n);
         subShorts(condSsbo, cond);
         subShorts(capSsbo, cap);
-        subBits(surfSsbo, surfBits, n);
-        if (surfacesY != null && surfacesY.length == w) {
-            subInt(surfacesYSsbo, surfacesY);
-        } else {
-            int[] defaultSurfs = new int[w];
-            java.util.Arrays.fill(defaultSurfs, h);
-            subInt(surfacesYSsbo, defaultSurfs); // TODO
-        }
+        subShorts(surfacesYSsbo, surfacesY);
     }
 
     public void uploadStaticOptics(byte[] emis, byte[] albedo) {
         requireInited();
         checkLen(emis, n, "emis");
         checkLen(albedo, n, "albedo");
+
         subBytes(emisSsbo, emis);
         subBytes(albedoSsbo, albedo);
     }
 
     public void uploadSunFactors(byte[] sunFactor) {
-        requireInited();
+        if (!isInited()) {
+            return;
+        }
         if (sunFactor == null || sunFactor.length != w) {
             throw new IllegalArgumentException("sunFactor must have length W=" + w);
         }
@@ -468,7 +530,7 @@ public final class TempMapGpuHost implements Disposable {
      * consecutive packed words into ranges and skipping shared words between adjacent cells.
      */
     public void uploadStaticCells(int[] dirtyCells, int count,
-                                  long[] solidBits, long[] maskBits, long[] surfBits,
+                                  long[] solidBits, long[] maskBits,
                                   short[] cond, short[] cap, byte[] emis, byte[] albedo) {
         requireInited();
         if (count <= 0) {
@@ -478,7 +540,6 @@ public final class TempMapGpuHost implements Disposable {
         uploadWordRuns(maskSsbo, dirtyCells, count, 5, wordIdx -> bitWord(maskBits, wordIdx));
         uploadWordRuns(condSsbo, dirtyCells, count, 1, wordIdx -> shortWord(cond, wordIdx));
         uploadWordRuns(capSsbo, dirtyCells, count, 1, wordIdx -> shortWord(cap, wordIdx));
-        uploadWordRuns(surfSsbo, dirtyCells, count, 5, wordIdx -> bitWord(surfBits, wordIdx));
         uploadWordRuns(emisSsbo, dirtyCells, count, 2, wordIdx -> byteWord(emis, wordIdx));
         uploadWordRuns(albedoSsbo, dirtyCells, count, 2, wordIdx -> byteWord(albedo, wordIdx));
     }
@@ -599,24 +660,19 @@ public final class TempMapGpuHost implements Disposable {
         if (OpenGL.DSA) {
             nglNamedBufferSubData(ssbo, 0L, size, address);
         } else {
-            int prev = glGetInteger(GL_SHADER_STORAGE_BUFFER_BINDING);
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
             nglBufferSubData(GL_SHADER_STORAGE_BUFFER, 0L, size, address);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, prev);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
         }
     }
 
     private void subBytes(int ssbo, byte[] rowMajor) {
-        int words = (rowMajor.length + 3) >>> 2;
-        for (int i = 0; i < words; i++) {
-            uploadIntBuf.setAtIndex(ValueLayout.JAVA_INT, i, byteWord(rowMajor, i));
+        MemorySegment.copy(rowMajor, 0, uploadIntBuf, ValueLayout.JAVA_BYTE, 0, rowMajor.length);
+        long bytes = ((long) rowMajor.length + 3L) & ~3L;
+        for (long i = rowMajor.length; i < bytes; i++) {
+            uploadIntBuf.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
         }
-        ssboSubData(ssbo, uploadIntBuf.asSlice(0, (long) words * 4L));
-    }
-
-    private void subInt(int ssbo, int[] rowMajor) {
-        MemorySegment.copy(rowMajor, 0, uploadIntBuf, ValueLayout.JAVA_INT, 0, rowMajor.length);
-        ssboSubData(ssbo, uploadIntBuf.asSlice(0, (long) rowMajor.length * 4L));
+        ssboSubData(ssbo, uploadIntBuf.asSlice(0, bytes));
     }
 
     public void dispatchThermal(Shader shader, float dt, ThermalConsts c) {
@@ -948,7 +1004,6 @@ public final class TempMapGpuHost implements Disposable {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.VyOut, vyOutSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Conductivity, condSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Capacity, capSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Surf, surfSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.SurfacesY, surfacesYSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Emis, emisSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Albedo, albedoSsbo);
@@ -982,6 +1037,10 @@ public final class TempMapGpuHost implements Disposable {
 
     public void dispatchHazeEma(Shader k, float alpha, float clampVar, float holdSigma, int holdTicks) {
         requireInited();
+        HazeCellRegion region = currentHazeCellRegion();
+        if (region.isEmpty()) {
+            return;
+        }
         ensureHazeHigh();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HazeEmaShader.TIn, tInSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HazeEmaShader.Haze, hazeSsbo);
@@ -993,12 +1052,20 @@ public final class TempMapGpuHost implements Disposable {
         k.setUniformInt(Uniforms.HazeEmaShader.u_holdTicks, holdTicks);
         k.setUniformInt(Uniforms.HazeEmaShader.u_worldWidth, w);
         k.setUniformInt(Uniforms.HazeEmaShader.u_worldHeight, h);
-        dispatchKernel(w);
+        k.setUniformInt(Uniforms.HazeEmaShader.u_regionX, region.x());
+        k.setUniformInt(Uniforms.HazeEmaShader.u_regionY, region.y());
+        k.setUniformInt(Uniforms.HazeEmaShader.u_regionWidth, region.width());
+        k.setUniformInt(Uniforms.HazeEmaShader.u_regionHeight, region.height());
+        dispatchKernel(region.width(), region.height());
     }
 
     public void dispatchHazeMedium(Shader k, float deltaHold, int ageMax, int tickPhase,
                                    float prevOffset, float prevScale) {
         requireInited();
+        HazePairRegion region = currentHazePairRegion();
+        if (region.isEmpty()) {
+            return;
+        }
         ensureHazePack();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HazeMediumShader.TIn, tInSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.HazeMediumShader.HazePack, hazePackSsbo);
@@ -1011,9 +1078,11 @@ public final class TempMapGpuHost implements Disposable {
         k.setUniformFloat(Uniforms.HazeMediumShader.u_prevScale, prevScale);
         k.setUniformInt(Uniforms.HazeMediumShader.u_worldWidth, w);
         k.setUniformInt(Uniforms.HazeMediumShader.u_worldHeight, h);
-
-        int pairsX = (w + 1) / 2;
-        dispatchKernel(pairsX);
+        k.setUniformInt(Uniforms.HazeMediumShader.u_regionPairX, region.pairX());
+        k.setUniformInt(Uniforms.HazeMediumShader.u_regionPairs, region.pairs());
+        k.setUniformInt(Uniforms.HazeMediumShader.u_regionY, region.y());
+        k.setUniformInt(Uniforms.HazeMediumShader.u_regionHeight, region.height());
+        dispatchKernel(region.pairs(), region.height());
     }
 
     public void dispatchPrePressureK(Shader k, PressureConsts c) {
@@ -1075,10 +1144,135 @@ public final class TempMapGpuHost implements Disposable {
         dispatchKernel(w);
     }
 
-    void dispatchKernel(int w) {
-        glDispatchCompute(groupsX(w), groupsY(h), 1);
+    void dispatchKernel(int width, int height) {
+        glDispatchCompute(groupsX(width), groupsY(height), 1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     }
+
+    void dispatchKernel(int width) {
+        dispatchKernel(width, h);
+    }
+
+    // region Haze dispatch window
+
+    /**
+     * Прямоугольник клеток, который реально читает heatHaze-шейдер.
+     * Мир замкнут по X (как в рендере) и ограничен по Y.
+     */
+    record HazeCellRegion(int x, int y, int width, int height) {
+        static final HazeCellRegion EMPTY = new HazeCellRegion(0, 0, 0, 0);
+
+        boolean isEmpty() {
+            return width <= 0 || height <= 0;
+        }
+    }
+
+    /**
+     * Окно пар клеток для hazeMedium. pairsX-координата циклическая,
+     * {@code pairs} не превышает общее число пар, поэтому каждая пара пишется один раз.
+     */
+    record HazePairRegion(int pairX, int y, int pairs, int height) {
+        static final HazePairRegion EMPTY = new HazePairRegion(0, 0, 0, 0);
+
+        boolean isEmpty() {
+            return pairs <= 0 || height <= 0;
+        }
+    }
+
+    static HazeCellRegion resolveHazeCellRegion(int regionX, int regionY, int regionWidth, int regionHeight,
+                                                int worldWidth, int worldHeight) {
+        if (worldWidth <= 0 || worldHeight <= 0 || regionWidth <= 0 || regionHeight <= 0) {
+            return HazeCellRegion.EMPTY;
+        }
+        int y0 = Math.max(regionY, 0);
+        long yEnd = Math.min((long) regionY + regionHeight, worldHeight);
+        if (y0 >= yEnd) {
+            return HazeCellRegion.EMPTY;
+        }
+        int x;
+        int width;
+        if (regionWidth >= worldWidth) {
+            x = 0;
+            width = worldWidth;
+        } else {
+            x = Math.floorMod(regionX, worldWidth);
+            width = regionWidth;
+        }
+        return new HazeCellRegion(x, y0, width, (int) (yEnd - y0));
+    }
+
+    static HazePairRegion resolveHazePairRegion(int regionX, int regionY, int regionWidth, int regionHeight,
+                                                int worldWidth, int worldHeight) {
+        HazeCellRegion cells = resolveHazeCellRegion(regionX, regionY, regionWidth, regionHeight,
+                worldWidth, worldHeight);
+        if (cells.isEmpty()) {
+            return HazePairRegion.EMPTY;
+        }
+        int pairsX = (worldWidth + 1) / 2;
+        if (cells.width() >= worldWidth) {
+            return new HazePairRegion(0, cells.y(), pairsX, cells.height());
+        }
+        int startPair = cells.x() >> 1;
+        int endCell = cells.x() + cells.width() - 1;
+        if (endCell >= worldWidth) {
+            endCell -= worldWidth;
+        }
+        int endPair = endCell >> 1;
+        int pairs = Math.floorMod(endPair - startPair, pairsX) + 1;
+        return new HazePairRegion(startPair, cells.y(), pairs, cells.height());
+    }
+
+    /**
+     * Задаёт область мира (в клетках), которую рендер heatHaze будет читать в этом кадре.
+     * Пустая ширина/высота отключает диспатч. До первого вызова диспатчится весь мир.
+     */
+    public void setHazeRegion(int originX, int originY, int width, int height) {
+        synchronized (hazeRegionLock) {
+            hazeRegionX = originX;
+            hazeRegionY = originY;
+            hazeRegionWidth = width;
+            hazeRegionHeight = height;
+            hazeRegionSet = true;
+        }
+    }
+
+    private HazeCellRegion currentHazeCellRegion() {
+        int rx, ry, rw, rh;
+        synchronized (hazeRegionLock) {
+            if (hazeRegionSet) {
+                rx = hazeRegionX;
+                ry = hazeRegionY;
+                rw = hazeRegionWidth;
+                rh = hazeRegionHeight;
+            } else {
+                rx = 0;
+                ry = 0;
+                rw = w;
+                rh = h;
+            }
+        }
+        return resolveHazeCellRegion(rx, ry, rw, rh, w, h);
+    }
+
+    private HazePairRegion currentHazePairRegion() {
+        int rx, ry, rw, rh;
+        synchronized (hazeRegionLock) {
+            if (hazeRegionSet) {
+                rx = hazeRegionX;
+                ry = hazeRegionY;
+                rw = hazeRegionWidth;
+                rh = hazeRegionHeight;
+            } else {
+                rx = 0;
+                ry = 0;
+                rw = w;
+                rh = h;
+            }
+        }
+        return resolveHazePairRegion(rx, ry, rw, rh, w, h);
+    }
+
+    // endregion
 
     public int width() {
         return w;
@@ -1087,6 +1281,514 @@ public final class TempMapGpuHost implements Disposable {
     public int height() {
         return h;
     }
+
+    // region GPU-тик и обмен с CPU-зеркалом
+
+    /**
+     * Сбрасывает GPU-состояние при пересоздании мира. Вызывается из
+     * {@link TemperatureMap#init()} до повторной инициализации/переиспользования хоста.
+     */
+    public void resetForNewWorld() {
+        tempDirtyCount = 0;
+        staticDirtyCount = 0;
+        clearSurfaceDirty();
+        densityStale = false;
+        staticDirty = true;
+        viewportSyncTick = -1;
+        viewportSyncFailures = 0;
+        synchronized (hazeRegionLock) {
+            hazeRegionSet = false;
+        }
+        try {
+            invalidate();
+            // Pending readback slots still reference the previous temps array;
+            // cancel them on the render thread instead of harvesting into it.
+            Runnable cancel = () -> {
+                try {
+                    if (TemperatureMap.gpuHost() == this && isInited()) {
+                        cancelReadbacks();
+                    }
+                } catch (Exception e) {
+                    log.error("", e);
+                }
+            };
+            if (renderThread == null || renderThread.isRenderThread()) {
+                cancel.run();
+            } else if (!renderThread.schedule(cancel)) {
+                cancel.run();
+            }
+        } catch (Exception e) {
+            log.error("", e);
+        }
+    }
+
+    void clearDirtyCounts() {
+        tempDirtyCount = 0;
+        staticDirtyCount = 0;
+        clearSurfaceDirty();
+    }
+
+    private void clearSurfaceDirty() {
+        synchronized (surfaceDirtyLock) {
+            surfaceDirtyCount = 0;
+        }
+    }
+
+    void queueTempCell(int x, int y) {
+        if (WORLD_WIDTH <= 0 || WORLD_HEIGHT <= 0 || temps == null) {
+            return;
+        }
+        if (!world.inBounds(x, y)) {
+            return;
+        }
+        int idx = pos2index(x, y);
+        if (tempDirtyCount >= tempDirtyIdx.length) {
+            tempDirtyIdx = java.util.Arrays.copyOf(tempDirtyIdx, tempDirtyIdx.length * 2);
+        }
+        tempDirtyIdx[tempDirtyCount++] = idx;
+    }
+
+    void queueSurfaceColumn(int x) {
+        if (w <= 0 || x < 0 || x >= w) {
+            return;
+        }
+        synchronized (surfaceDirtyLock) {
+            if (surfaceDirtyCount >= surfaceDirtyIdx.length) {
+                surfaceDirtyIdx = java.util.Arrays.copyOf(surfaceDirtyIdx, surfaceDirtyIdx.length * 2);
+            }
+            surfaceDirtyIdx[surfaceDirtyCount++] = x;
+        }
+    }
+
+    private boolean hasSurfaceDirty() {
+        synchronized (surfaceDirtyLock) {
+            return surfaceDirtyCount > 0;
+        }
+    }
+
+    private void flushSurfaceColumns() {
+        int count;
+        int[] columns;
+        synchronized (surfaceDirtyLock) {
+            count = surfaceDirtyCount;
+            surfaceDirtyCount = 0;
+            if (count <= 0) {
+                return;
+            }
+            columns = java.util.Arrays.copyOf(surfaceDirtyIdx, count);
+        }
+        short[] surfaceY = world != null ? world.surfaces : null;
+        if (surfaceY == null || surfaceY.length != w) {
+            return;
+        }
+        java.util.Arrays.sort(columns);
+        int uniq = 0;
+        for (int k = 0; k < count; k++) {
+            int col = columns[k];
+            if (col < 0 || col >= w) {
+                continue;
+            }
+            if (uniq == 0 || columns[uniq - 1] != col) {
+                columns[uniq++] = col;
+            }
+        }
+        if (uniq == 0) {
+            return;
+        }
+        uploadWordRuns(surfacesYSsbo, columns, uniq, 1, wordIdx -> shortWord(surfaceY, wordIdx));
+    }
+
+    void queueStaticCell(int x, int y) {
+        if (WORLD_WIDTH <= 0 || WORLD_HEIGHT <= 0) {
+            return;
+        }
+        if (!world.inBounds(x, y)) {
+            return;
+        }
+        int idx = pos2index(x, y);
+        if (staticDirtyCount >= staticDirtyIdx.length) {
+            staticDirtyIdx = java.util.Arrays.copyOf(staticDirtyIdx, staticDirtyIdx.length * 2);
+        }
+        staticDirtyIdx[staticDirtyCount++] = idx;
+    }
+
+    void flushStaticCells() {
+        int count = staticDirtyCount;
+        staticDirtyCount = 0;
+        if (count <= 0) {
+            return;
+        }
+        int cells = WORLD_WIDTH * WORLD_HEIGHT;
+        int[] idx = staticDirtyIdx;
+        java.util.Arrays.sort(idx, 0, count);
+        int uniq = 0;
+        for (int k = 0; k < count; k++) {
+            int cell = idx[k];
+            if (cell < 0 || cell >= cells) {
+                continue;
+            }
+            if (uniq == 0 || idx[uniq - 1] != cell) {
+                idx[uniq++] = cell;
+            }
+        }
+        if (uniq == 0) {
+            return;
+        }
+        uploadStaticCells(idx, uniq, blockSolid, boundaryMask,
+                condRawProp, capProp, emisProp, albedoProp);
+    }
+
+    void flushTempDirty() {
+        if (!isInited()) {
+            clearDirtyCounts();
+            return;
+        }
+        int count = tempDirtyCount;
+        if (count == 0) {
+            return;
+        }
+        tempDirtyCount = 0;
+        int[] idx = tempDirtyIdx;
+        java.util.Arrays.sort(idx, 0, count);
+        int uniq = 0;
+        for (int k = 0; k < count; k++) {
+            if (k == 0 || idx[k] != idx[k - 1]) {
+                idx[uniq++] = idx[k];
+            }
+        }
+
+        if (uniq > temps.length / 2) {
+            uploadTemps(temps);
+            return;
+        }
+        uploadTempCells(idx, temps, uniq);
+    }
+
+    private void uploadStaticData() {
+        uploadStatic(blockSolid, boundaryMask, condRawProp, capProp, world.surfaces);
+        uploadStaticOptics(emisProp, albedoProp);
+        uploadSunFactors(sunFactorW);
+    }
+
+    /**
+     * Проверяет, что readback'и, поставленные на прошлом тике, завершились, и
+     * забирает их до того, как тик начнёт читать/писать CPU-зеркало.
+     */
+    boolean pollReadbacksBeforeTick() {
+        if (!isInited()) {
+            return true;
+        }
+        long prof = ScopeProfiler.begin();
+        boolean readbacksReady;
+        try {
+            readbacksReady = pollReadbacks(READBACK_TICK_WAIT_NS);
+        } finally {
+            ScopeProfiler.end("cpu.pollReadbacks", prof);
+        }
+        return readbacksReady;
+    }
+
+    boolean tick(long gpuTickStartNs, int tickPhase) {
+        if (!isInited()) {
+            return false;
+        }
+        long profTick = ScopeProfiler.begin();
+        try {
+            // Harvest timer queries issued on previous ticks before reusing their slots.
+            long profPoll = ScopeProfiler.begin();
+            try {
+                GpuTimer.prepare();
+                GpuTimer.poll();
+            } finally {
+                ScopeProfiler.end("cpu.pollQueries", profPoll);
+            }
+
+            long prof;
+            if (staticDirty) {
+                clearSurfaceDirty();
+                prof = ScopeProfiler.begin();
+                try {
+                    uploadStaticData();
+                } finally {
+                    ScopeProfiler.end("cpu.uploadStatic", prof);
+                }
+                staticDirty = false;
+                staticDirtyCount = 0;
+            } else {
+                if (staticDirtyCount > 0) {
+                    prof = ScopeProfiler.begin();
+                    try {
+                        flushStaticCells();
+                    } finally {
+                        ScopeProfiler.end("cpu.flushStaticCells", prof);
+                    }
+                }
+                if (hasSurfaceDirty()) {
+                    prof = ScopeProfiler.begin();
+                    try {
+                        flushSurfaceColumns();
+                    } finally {
+                        ScopeProfiler.end("cpu.flushSurfaceColumns", prof);
+                    }
+                }
+            }
+            if (!isResident()) {
+                prof = ScopeProfiler.begin();
+                try {
+                    uploadDynamic(temps, vx, vy, density, divergence);
+                } finally {
+                    ScopeProfiler.end("cpu.uploadDynamic", prof);
+                }
+            }
+            prof = ScopeProfiler.begin();
+            try {
+                recomputeSunFactors();
+            } finally {
+                ScopeProfiler.end("cpu.sunFactors", prof);
+            }
+
+            if (HAZE_MODE == HAZE_MODE_MEDIUM) {
+                long profHaze = ScopeProfiler.begin();
+                try {
+                    GpuTimer.begin("gpu.hazeMedium");
+                    dispatchHazeMedium(hazeMedium, HAZE_DELTA_HOLD, HAZE_AGE_MAX, tickPhase, HAZE_PREV_OFFSET, HAZE_PREV_SCALE);
+                } finally {
+                    GpuTimer.end();
+                    ScopeProfiler.end("cpu.hazeMedium", profHaze);
+                }
+            }
+
+            long profThermal = ScopeProfiler.begin();
+            try {
+                GpuTimer.begin("gpu.thermal");
+                dispatchThermalK(thermalBuoyancy, DT,
+                        new ThermalConsts(BUOYANCY_K, USE_GRAVITY ? GRAVITY_STRENGTH : 0f,
+                                DAMPING, DISABLE_VELOCITY_DIFFUSION ? 0f : VELOCITY_DIFFUSION,
+                                VELOCITY_CUTOFF, COND_SKY, COND_GROUND, 0f, SPACE_TEMP,
+                                CONDUCTIVITY_SCALE, CAPACITY_SCALE,
+                                USE_COOLING,
+                                USE_ATMOSPHERIC_COOLING,
+                                ATMOSPHERIC_COOLING_RATE / (WORLD_HEIGHT / 1000.0f),
+                                USE_RADIATIVE_COOLING,
+                                RADIATIVE_COOLING_RATE,
+                                RADIATIVE_T_REF * RADIATIVE_T_REF * RADIATIVE_T_REF * RADIATIVE_T_REF,
+                                USE_SOLAR_HEATING,
+                                SOLAR_FLUX,
+                                DISABLE_VELOCITY_DIFFUSION),
+                        COOLING_SLOPE, 1);
+            } finally {
+                GpuTimer.end();
+                ScopeProfiler.end("cpu.thermal", profThermal);
+            }
+
+            swap();
+
+            runGpuPressureAndAdvection();
+
+            swap();
+
+            if (HAZE_MODE == HAZE_MODE_HIGH) {
+                long profHaze = ScopeProfiler.begin();
+                try {
+                    GpuTimer.begin("gpu.hazeEma");
+                    dispatchHazeEma(hazeEma, (float) (1.0 - Math.exp(-DT / HAZE_TAU_SECONDS)), HAZE_VAR_CLAMP, HAZE_HOLD_SIGMA, HAZE_HOLD_TICKS);
+                } finally {
+                    GpuTimer.end();
+                    ScopeProfiler.end("cpu.hazeEma", profHaze);
+                }
+            }
+
+            if (GPU_FULL_READBACK) {
+                long profReadback = ScopeProfiler.begin();
+                try {
+                    ensureCpuMirrorBuffers();
+                    downloadCurrent(temps, vx, vy);
+                    cancelReadbacks();
+                    viewportSyncTick = -1;
+                    densityStale = true;
+                    tempDirtyCount = 0;
+                } finally {
+                    ScopeProfiler.end("cpu.fullReadback", profReadback);
+                }
+                long profPublish = ScopeProfiler.begin();
+                try {
+                    TemperatureMap.publishTempSnapshot();
+                } finally {
+                    ScopeProfiler.end("cpu.publishSnapshot", profPublish);
+                }
+            }
+            TemperatureMap.blendAvgFrameTime(gpuTickStartNs);
+            return true;
+        } catch (Exception e) {
+            log.error("", e);
+            return false;
+        } finally {
+            ScopeProfiler.end("cpu.gpuTick", profTick);
+        }
+    }
+
+    private void runGpuPressureAndAdvection() {
+        PressureConsts pc = PressureConsts.current();
+        long prof = ScopeProfiler.begin();
+        try {
+            GpuTimer.begin("gpu.prePressure");
+            dispatchPrePressureK(prePressure, pc);
+        } finally {
+            GpuTimer.end();
+            ScopeProfiler.end("cpu.prePressure", prof);
+        }
+        int activeDiameter = estimateActiveDiameter();
+        int iterations = TemperatureMap.adaptiveIterations(Math.max(activeDiameter, 64));
+        prof = ScopeProfiler.begin();
+        try {
+            GpuTimer.begin("gpu.sor");
+            Shader sor = this.sor;
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.SorShader.Mask, maskSsbo);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.SorShader.Density, densitySsbo);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.SorShader.Div, divSsbo);
+            sor.use();
+            sor.setUniformInt(Uniforms.SorShader.u_worldWidth, w);
+            sor.setUniformInt(Uniforms.SorShader.u_worldHeight, h);
+            for (int iter = 0; iter < iterations; iter++) {
+                float omega = (iter == 0) ? FIRST_SOR_OMEGA : SOR_OMEGA;
+                sor.setUniformFloat(Uniforms.SorShader.u_omega, omega);
+
+                sor.setUniformInt(Uniforms.SorShader.u_offset, 0);
+                dispatchKernel(w);
+
+                sor.setUniformInt(Uniforms.SorShader.u_offset, 1);
+                dispatchKernel(w);
+            }
+        } finally {
+            GpuTimer.end();
+            ScopeProfiler.end("cpu.sor", prof);
+        }
+        prof = ScopeProfiler.begin();
+        try {
+            GpuTimer.begin("gpu.pressureGradient");
+            dispatchGradientK(pressureGradient, DT, PRESSURE_GRAD);
+        } finally {
+            GpuTimer.end();
+            ScopeProfiler.end("cpu.pressureGradient", prof);
+        }
+        swapVxVy();
+        prof = ScopeProfiler.begin();
+        try {
+            GpuTimer.begin("gpu.advection");
+            dispatchAdvectionK(advection, DT);
+        } finally {
+            GpuTimer.end();
+            ScopeProfiler.end("cpu.advection", prof);
+        }
+    }
+
+    private int estimateActiveDiameter() {
+        int chunkCount = activeChunkCount;
+        if (chunkCount == 0) {
+            return 64;
+        }
+        int minCx = chunksX, maxCx = -1, minCy = chunksY, maxCy = -1;
+        for (int i = 0; i < chunkCount; i++) {
+            int packed = activeChunkIndices[i];
+            int cx = packed >> 16;
+            int cy = packed & 0xFFFF;
+
+            minCx = Math.min(minCx, cx);
+            maxCx = Math.max(maxCx, cx);
+            minCy = Math.min(minCy, cy);
+            maxCy = Math.max(maxCy, cy);
+        }
+        return Math.max((maxCx - minCx + 1) << chunkShift, (maxCy - minCy + 1) << chunkShift);
+    }
+
+    void syncDensityIfStale() {
+        if (!densityStale) {
+            return;
+        }
+        if (!isInited()) {
+            densityStale = false;
+            return;
+        }
+        try {
+            ensureCpuMirrorBuffers();
+            downloadDensity(density);
+        } catch (Exception e) {
+            log.error("", e);
+        }
+        densityStale = false;
+    }
+
+    /**
+     * Ставит в очередь readback видимой области. Вызывается с потока обновления,
+     * а issue/poll уходят на render thread.
+     */
+    public void syncViewport(int minX, int minY, int rw, int rh) {
+        if (!isInited() || GPU_FULL_READBACK) {
+            return;
+        }
+        int worldW = WORLD_WIDTH;
+        int worldH = WORLD_HEIGHT;
+        int clampedX = Math.clamp(minX, 0, worldW - 1);
+        int clampedY = Math.clamp(minY, 0, worldH - 1);
+        int clampedW = Math.min(rw, worldW - clampedX);
+        int clampedH = Math.min(rh, worldH - clampedY);
+        if (clampedW <= 0 || clampedH <= 0) {
+            return;
+        }
+        float[] dst = temps;
+        int tick = frameCounter.get();
+        int dstOffset = clampedY * worldW + clampedX;
+        if (renderThread == null) {
+            return;
+        }
+        renderThread.submit(() -> {
+            try {
+                syncViewportOnRenderThread(clampedX, clampedY, clampedW, clampedH, tick, dst, worldW, dstOffset);
+            } catch (Exception e) {
+                log.error("", e);
+            }
+        });
+    }
+
+    private void syncViewportOnRenderThread(int x, int y, int rw, int rh,
+                                            int tick, float[] dst, int stride, int dstOffset) {
+        if (TemperatureMap.gpuHost() != this || !isInited() || dst != TemperatureMap.temps) {
+            return;
+        }
+        if (x == viewportSyncX && y == viewportSyncY && rw == viewportSyncW && rh == viewportSyncH
+                && tick == viewportSyncTick) {
+            long prof = ScopeProfiler.begin();
+            try {
+                pollReadbacks();
+            } finally {
+                ScopeProfiler.end("cpu.viewportPoll", prof);
+            }
+            if (failedReadbackCount() != viewportSyncFailures) {
+                // Harvest failed and was dropped: force a reissue next frame.
+                viewportSyncTick = -1;
+            }
+            return;
+        }
+        long profReadback = ScopeProfiler.begin();
+        boolean queued;
+        try {
+            queued = readbackTempRegion(x, y, rw, rh, dst, stride, dstOffset);
+        } finally {
+            ScopeProfiler.end("cpu.viewportReadback", profReadback);
+        }
+        if (queued) {
+            viewportSyncTick = tick;
+            viewportSyncX = x;
+            viewportSyncY = y;
+            viewportSyncW = rw;
+            viewportSyncH = rh;
+            viewportSyncFailures = failedReadbackCount();
+        }
+        // Dropped (all ring slots in flight): leave the cache untouched so the next
+        // frame retries instead of polling a snapshot that was never queued.
+    }
+
+    // endregion
 
     public boolean isInited() {
         return inited;
@@ -1102,7 +1804,7 @@ public final class TempMapGpuHost implements Disposable {
             glDeleteBuffers(new int[]{
                     solidSsbo, maskSsbo, tInSsbo, hazeSsbo, hazeHoldSsbo, hazePackSsbo, vxInSsbo, vyInSsbo,
                     tOutSsbo, vxOutSsbo, vyOutSsbo, condSsbo, capSsbo,
-                    densitySsbo, divSsbo, surfSsbo, surfacesYSsbo,
+                    densitySsbo, divSsbo, surfacesYSsbo,
                     emisSsbo, albedoSsbo, sunFactorSsbo});
             if (readbackRing != null) {
                 for (ReadbackSlot slot : readbackRing) {

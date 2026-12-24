@@ -26,7 +26,7 @@ public final class Hotkeys {
                 Application.log.error(t);
             }
         }
-        if (Debug.debugLevel > 0) {
+        if (Debug.debugLevel > 0 && Global.input.pressed(GLFW.GLFW_KEY_Z)) { // Z+(скролл вверх/вниз)
             if (input.scrollDelta() > 0) {
                 camera.setZoom(camera.zoom() * 1.1f);
             } else if (input.scrollDelta() < 0) {

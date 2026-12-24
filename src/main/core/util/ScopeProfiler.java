@@ -178,4 +178,60 @@ public final class ScopeProfiler {
         int dot = name.indexOf('.');
         return dot >= 0 ? name.substring(dot + 1) : name;
     }
+
+    /**
+     * Text table matching the F3+D overlay: NAME | MIN(ns) | AVG(ns) | MAX(ns) | CALLS,
+     * grouped and ordered like {@link #groupedSnapshot()}. Unlike the overlay, never
+     * truncates rows or names to fit the viewport.
+     */
+    public static String formatDump(long droppedGpuQueries) {
+        List<Entry> rows = groupedSnapshot();
+        String[] header = {"NAME", "MIN(ns)", "AVG(ns)", "MAX(ns)", "CALLS"};
+        int columnCount = header.length;
+        int[] widths = new int[columnCount];
+        for (int i = 0; i < columnCount; i++) {
+            widths[i] = header[i].length();
+        }
+        String[][] cells = new String[rows.size()][];
+        for (int r = 0; r < rows.size(); r++) {
+            Entry row = rows.get(r);
+            String[] line = {
+                    row.name(),
+                    Long.toString(row.minNs()),
+                    Long.toString(row.avgNs()),
+                    Long.toString(row.maxNs()),
+                    Long.toString(row.calls())
+            };
+            cells[r] = line;
+            for (int i = 0; i < columnCount; i++) {
+                widths[i] = Math.max(widths[i], line[i].length());
+            }
+        }
+
+        StringBuilder out = new StringBuilder();
+        appendDumpRow(out, header, widths);
+        if (droppedGpuQueries > 0) {
+            out.append("dropped GPU queries: ").append(droppedGpuQueries).append('\n');
+        }
+        for (String[] line : cells) {
+            appendDumpRow(out, line, widths);
+        }
+        return out.toString();
+    }
+
+    private static void appendDumpRow(StringBuilder out, String[] cells, int[] widths) {
+        for (int i = 0; i < cells.length; i++) {
+            if (i > 0) {
+                out.append("  ");
+            }
+            String cell = cells[i];
+            int pad = widths[i] - cell.length();
+            if (i == 0) {
+                out.append(cell).append(" ".repeat(pad));
+            } else {
+                out.append(" ".repeat(pad)).append(cell);
+            }
+        }
+        out.append('\n');
+    }
 }

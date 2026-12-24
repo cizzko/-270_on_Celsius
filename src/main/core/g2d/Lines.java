@@ -184,10 +184,10 @@ public final class Lines {
         float dx = x1 - x0;
         float dy = y1 - y0;
         float end = (float) Math.hypot(dx, dy);
-        int clampedSegs = Math.clamp(segs, 1, BEAM_MAX_SEGMENTS);
         if (end <= 0.01f) {
             return;
         }
+        int clampedSegs = Math.clamp(segs, 1, BEAM_MAX_SEGMENTS);
         float dirX = dx / end;
         float dirY = dy / end;
 

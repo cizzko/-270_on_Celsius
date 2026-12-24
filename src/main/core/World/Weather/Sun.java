@@ -10,7 +10,6 @@ import core.g2d.StackfulRender;
 import core.g2d.Texture;
 import core.graphic.Color;
 import core.graphic.Colorf;
-import core.graphic.ShadowMap;
 import core.util.Debug;
 
 import static core.Global.*;
@@ -125,15 +124,9 @@ public class Sun extends GameObject {
         alpha = Math.clamp(alpha, 0f, 1f);
 
         int aGradient = Color.toInt(alpha);
-        int deleteGradient = Math.clamp(aGradient, 0, 150);
         int backGradient = Color.clamp(aGradient);
 
-        int color = Color.rgba8888(deleteGradient, deleteGradient, deleteGradient, 0);
-        // ShadowMap.setSunFade(color);
-
         skyColor.set(255, 255, 255, backGradient);
-
-        ShadowMap.setDirty(true);
     }
 
     @Override

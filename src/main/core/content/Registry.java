@@ -2,6 +2,7 @@ package core.content;
 
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2ShortOpenHashMap;
+import org.apache.logging.log4j.lang.NonNull;
 import org.jetbrains.annotations.Nullable;
 
 public final class Registry<T extends ContentType> {
@@ -43,7 +44,7 @@ public final class Registry<T extends ContentType> {
         return id2Type.length;
     }
 
-    public T[] values() {
+    public @NonNull T[] values() {
         return id2Type;
     }
 }

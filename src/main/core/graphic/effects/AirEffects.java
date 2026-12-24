@@ -14,10 +14,6 @@ public final class AirEffects {
         sparkExplosion.update(dt);
     }
 
-    public static void updateGpu() {
-        heatHazePost.updateGpu();
-    }
-
     public static boolean bind() {
         if (heatHazePost.active()) {
             heatHazePost.bind();

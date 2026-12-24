@@ -94,7 +94,7 @@ public class WorldGeneratorTMP {
                         Debug.saveWorldImage();
                         scheduler.post(() -> startGame(playGameScene));
                     })
-                    .whenComplete((__, e) -> {
+                    .whenComplete((_, e) -> {
                         if (e != null) {
                             log.error("Failed to generate world", e);
                         }
@@ -107,11 +107,11 @@ public class WorldGeneratorTMP {
                             timedRun("generating: copy",
                             () -> copy()))
                     .thenRun(
-                            timedRun("generating temperature map",
-                            () -> TemperatureMap.generate()))
-                    .thenRun(
                             timedRun("height map generation",
                                     () -> genHeightMap()))
+                    .thenRun(
+                            timedRun("generating temperature map",
+                            () -> TemperatureMap.generate()))
                     .thenRun(
                             timedRun("generating player",
                             () -> spawnPlayer()))
@@ -130,6 +130,7 @@ public class WorldGeneratorTMP {
 
     private static void genHeightMap() {
         ShadowMap.updateHeights();
+        world.recomputeSurfaces();
     }
 
     private static void spawnPlayer() {
@@ -161,7 +162,7 @@ public class WorldGeneratorTMP {
      * @return фьючр для цепочки
      */
     private static <T> Function<T, CompletableFuture<Void>> timedCompose(String stepName, Supplier<CompletableFuture<Void>> taskSupplier) {
-        return __ -> {
+        return _ -> {
             long stepStart = System.currentTimeMillis();
             return taskSupplier.get().thenRun(() -> {
                 log(stepName + " took: " + (System.currentTimeMillis() - stepStart) + "ms");
@@ -751,7 +752,7 @@ public class WorldGeneratorTMP {
         generateHerb();
     }
 
-    private static void generateTrees(World world) {
+    private static void generateTrees(World ignoredWorld) {
         //todo проверить
         //generateForest(80, 2, 20, 4, 8, "tree0", "tree1");
     }
@@ -843,9 +844,12 @@ public class WorldGeneratorTMP {
         for (int i = 0; i < Math.random() * ((world.sizeX + world.sizeY) / RESOURCES_ITER_DIVISOR); i++) {
             boolean[][] noise = PerlinNoiseGenerator.createBoolNoise((int) (Math.random() * RESOURCES_NOISE_BOUND), (int) (Math.random() * RESOURCES_NOISE_BOUND), RESOURCES_NOISE_SCALE);
             Point2i randPos = randAtGround();
+            if (noise.length == 0 || noise[0].length == 0) {
+                continue;
+            }
 
-            for (int x = 0; x < noise.length; x++) {
-                for (int y = 0; y < noise[0].length; y++) {
+            for (int y = 0; y < noise[0].length; y++) {
+                for (int x = 0; x < noise.length; x++) {
                     if (noise[x][y] && world.getBlock(x + randPos.x, y + randPos.y).type == Type.SOLID) {
                         world.set(x + randPos.x, y + randPos.y, obj, false);
                     }

@@ -46,15 +46,19 @@ public final class WorldDrawing {
         var block = Global.content.blocksRegistry.typeById(blockId);
 
         if (viewport.overlaps(x, y, x+block.tileCountX, y+block.tileCountY)) {
-            Color color = ShadowMap.getColorTo(x, y, TmpShapes.c1);
-            int a = (color.r() + color.g() + color.b()) / 3;
+            int base = ShadowMap.lightByte(x, y);
+            int r, g, b;
             if (canBreak) {
-                color.set(Math.max(0, a - 150), Math.max(0, a - 150), a, 255);
+                r = Math.max(0, base - 150);
+                g = r;
+                b = base;
             } else {
-                color.set(a, Math.max(0, a - 150), Math.max(0, a - 150), 255);
+                r = base;
+                g = Math.max(0, base - 150);
+                b = g;
             }
 
-            draw(block.texture, color.rgba8888(), x, y, block.tileCountX, block.tileCountY);
+            draw(block.texture, Color.rgba8888(r, g, b, 255), x, y, block.tileCountX, block.tileCountY);
             drawDamage(block, hp, x, y);
         }
     }
@@ -219,7 +223,7 @@ public final class WorldDrawing {
                     if (maxArea <= 1) {
                         continue;
                     }
-                    int shadow = ShadowMap.getColorTo(x, y, TmpShapes.c1).rgba8888();
+                    int shadow = ShadowMap.lightRgba(x, y);
                     var blocks = rects.computeIfAbsent(tileId, _ -> new ArrayList<>());
 
                     short w = (short)(maxX2 - x + 1);
@@ -303,9 +307,7 @@ public final class WorldDrawing {
         }
 
         private void drawBlock0(int x, int y, Block block, int hp) {
-            Color color = shadowColorTo(x, y);
-
-            StackfulRender.draw(block.texture, color.rgba8888(), x, y, block.tileCountX, block.tileCountY);
+            StackfulRender.draw(block.texture, shadowColorTo(x, y), x, y, block.tileCountX, block.tileCountY);
             drawDamage(block, hp, x, y);
 
             if (block.isEntity()) {
@@ -331,6 +333,12 @@ public final class WorldDrawing {
             minY = (short) viewport.minY;
             maxX = (short) viewport.maxX;
             maxY = (short) viewport.maxY;
+
+            // Отдельный viewport для culling preview-блоков; не зависит от ShadowMap.
+            WorldDrawing.viewport.minX = viewport.minX;
+            WorldDrawing.viewport.minY = viewport.minY;
+            WorldDrawing.viewport.maxX = viewport.maxX;
+            WorldDrawing.viewport.maxY = viewport.maxY;
 
             //todo бубубубебебе
             TemperatureMap.syncViewport(minX, minY, maxX - minX + 1, maxY - minY + 1);
@@ -359,37 +367,46 @@ public final class WorldDrawing {
 
         public boolean isSameShadowAndTemp(int x, int y,
                                            int ox, int oy) {
+            int l1 = ShadowMap.rawLightByte(x, y);
+            int l2 = ShadowMap.rawLightByte(ox, oy);
+            int g1 = l1 < 0 ? 255 : l1;
+            int g2 = l2 < 0 ? 255 : l2;
+            if (g1 != g2) {
+                return false;
+            }
 
-            int c1 = rawColorTo(x, y).rgba8888();
-            int c2 = rawColorTo(ox, oy).rgba8888();
-            return c1 == c2;
+            float t1 = TemperatureMap.getTempCell(x, y);
+            float t2 = TemperatureMap.getTempCell(ox, oy);
+            int a1 = shadowTempShift(t1);
+            int a2 = shadowTempShift(t2);
+            if (a1 == a2) {
+                return true;
+            }
+            return Color.rgba8888(g1 - a1, g1 - (a1 / 2), g1, 255)
+                    == Color.rgba8888(g2 - a2, g2 - (a2 / 2), g2, 255);
         }
     }
 
-    private static Color shadowColorTo(int x, int y) {
-        Color color = ShadowMap.getColorTo(x, y, TmpShapes.c1);
-        final int lowestLimit = -20;
-        final int maxColor = 120;
-        float temp = TemperatureMap.getTempCell(x, y);
+    private static final float SHADOW_TEMP_LOWEST = -20f;
+    private static final int SHADOW_TEMP_MAX_COLOR = 120;
 
-        if (temp < lowestLimit) {
-            int a = (int) Math.min(maxColor, Math.abs((temp + lowestLimit) / 3));
-            color.set(color.r() - a, color.g() - (a / 2), color.b(), color.a());
+    private static int shadowTempShift(float temp) {
+        if (temp >= SHADOW_TEMP_LOWEST) {
+            return 0;
         }
-        return color;
+        return (int) Math.min(SHADOW_TEMP_MAX_COLOR, Math.abs((temp + SHADOW_TEMP_LOWEST) / 3));
     }
 
-    private static Color rawColorTo(int x, int y) {
-        Color color = ShadowMap.rawColorTo(x, y, TmpShapes.c1);
-        final int lowestLimit = -20;
-        final int maxColor = 120;
-        float temp = TemperatureMap.getTempCell(x, y);
-
-        if (temp < lowestLimit) {
-            int a = (int) Math.min(maxColor, Math.abs((temp + lowestLimit) / 3));
-            color.set(color.r() - a, color.g() - (a / 2), color.b(), color.a());
+    private static int shadowTempRgba(int gray, float temp) {
+        int a = shadowTempShift(temp);
+        if (a == 0) {
+            return ShadowMap.grayRgba(gray);
         }
-        return color;
+        return Color.rgba8888(gray - a, gray - (a / 2), gray, 255);
+    }
+
+    private static int shadowColorTo(int x, int y) {
+        return shadowTempRgba(ShadowMap.lightByte(x, y), TemperatureMap.getTempCell(x, y));
     }
 
     private static final float GLOW_TEMP_MIN = 150f;

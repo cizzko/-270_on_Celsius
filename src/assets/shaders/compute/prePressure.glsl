@@ -7,7 +7,7 @@ layout(std430, binding = 2) readonly buffer VyIn { float vyIn[]; };
 layout(std430, binding = 3) buffer Pressure { float pressure[]; };
 layout(std430, binding = 4) buffer Divergence { float divergence[]; };
 layout(std430, binding = 5) readonly buffer Temps { float t[]; };
-layout(std430, binding = 6) readonly buffer SurfacesY { int surfaceY[]; };
+layout(std430, binding = 6) readonly buffer SurfacesY { uint surfaceYWords[]; };
 
 uniform float u_pressureDecay, u_pressureK, u_dt;
 uniform float u_thermalExpansion, u_refTemp, u_tempScale, u_densityK, u_pressureSleep;
@@ -15,6 +15,10 @@ uniform int u_worldWidth, u_worldHeight;
 
 bool maskAt(int idx) {
     return ((maskBits[idx >> 5] >> uint(idx & 31)) & 1u) != 0u;
+}
+int surfaceYAt(int x) {
+    uint word = surfaceYWords[x >> 1];
+    return int((word >> uint((x & 1) << 4)) & 0xFFFFu);
 }
 
 void main() {
@@ -51,7 +55,7 @@ void main() {
     precise float divVal = (divergenceScale * 1.0) * (dVx + dVy);
 
     if (u_thermalExpansion != 0.0) {
-        int sy = surfaceY[wx];
+        int sy = surfaceYAt(wx);
         if (yy < sy) {
             precise float delta = (t[idx] - u_refTemp) / max(u_tempScale, 1.0);
             divVal += (1.0 * u_thermalExpansion) * u_tempScale * tanh(delta);

@@ -3,21 +3,20 @@ package core.graphic.effects;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
-import java.nio.FloatBuffer;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 
 import core.Global;
 import core.gen.Bindings;
 import core.gen.Uniforms;
-import org.lwjgl.BufferUtils;
 import org.lwjgl.system.MemoryStack;
 import core.PlayGameScene;
 import core.Time;
-import core.World.TempMapGpuHost;
+import core.World.TherMapGpu;
 import core.World.TemperatureMap;
 import core.content.blocks.Block;
 import core.g2d.Fbo;
 import core.g2d.GpuTimer;
-import core.g2d.Mesh;
 import core.g2d.OpenGL;
 import core.g2d.Shader;
 import core.g2d.Shaders;
@@ -38,6 +37,9 @@ public final class HeatHazePost implements Disposable {
     public static final float HEMPM_FLOOR_TEMP = 600f;
     public static final float HEMPM_TEMP_RAMP = 600f;
     public static final float VIS_CUT = 0.15f;
+    static final int RATE_SCALE = Short.MAX_VALUE;
+    static final float INV_RATE_SCALE = 1f / RATE_SCALE;
+    static final int VIS_CUT_Q = Math.round(VIS_CUT * RATE_SCALE);
     public static float SIGMA_LOW = 0.05f;
     public static float SIGMA_HIGH = 2.0f;
     public static float DELTA_LOW = 0.05f;
@@ -49,8 +51,10 @@ public final class HeatHazePost implements Disposable {
 
     private static final int MAX_MASK_CELLS = 1024;
     private static final int MAX_BLOCK_CELLS = 200_000;
-    private static final int MASK_DRIFT_PAD = 1;
     private static final float HOLD_TAU_SECONDS = 0.6f;
+    private static final VarHandle BLOCK_VERTEX = MethodHandles.insertCoordinates(
+            ValueLayout.JAVA_FLOAT.arrayElementVarHandle(), 1, 0L
+    ).withInvokeExactBehavior();
 
     private final Rectangle region = new Rectangle();
 
@@ -58,22 +62,18 @@ public final class HeatHazePost implements Disposable {
     private int fullscreenVao, fullscreenVbo;
     private int quadFbW, quadFbH;
     private int blockVao, blockVbo;
-    private float[] blockVertices;
+    private Arena blockArena;
+    private MemorySegment blockVertices;
+    private int blockCapacity;
     private int blockVertCount;
-    private FloatBuffer blockUploadBuf;
-    private int rateTex = -1;
     private int regionW, regionH;
-    private int texCapW, texCapH;
     private int minX, minY;
-    private float[] rateData;
-    private float[] holdData;
-    private Arena rateArena;
-    private MemorySegment rateBytes;
+    private short[] rateData;
+    private short[] holdData;
 
     private float elapsed;
 
     private float boundsX, boundsY, boundsW, boundsH;
-    private int maskLoX, maskLoY;
 
     private volatile boolean active;
 
@@ -84,15 +84,23 @@ public final class HeatHazePost implements Disposable {
         return active;
     }
 
-    public void reset() {
+    public synchronized void reset() {
         active = false;
+        clearHazeRegion();
         boundsX = 0f;
         boundsY = 0f;
         boundsW = 0f;
         boundsH = 0f;
     }
 
-    public void bind() {
+    private static void clearHazeRegion() {
+        TherMapGpu host = TemperatureMap.gpuHost();
+        if (host != null) {
+            host.setHazeRegion(0, 0, 0, 0);
+        }
+    }
+
+    public synchronized void bind() {
         int vw = input.viewportWidth();
         int vh = input.viewportHeight();
         if (vw <= 0 || vh <= 0) {
@@ -106,7 +114,7 @@ public final class HeatHazePost implements Disposable {
         fbo.bind();
     }
 
-    public void unbind() {
+    public synchronized void unbind() {
         if (fbo == null) {
             return;
         }
@@ -114,15 +122,12 @@ public final class HeatHazePost implements Disposable {
         glViewport(input.viewportX(), input.viewportY(), input.viewportWidth(), input.viewportHeight());
     }
 
-    public void draw() {
+    public synchronized void draw() {
         if (fbo == null || input.fbWidth() <= 0 || input.fbHeight() <= 0) {
             return;
         }
-        TempMapGpuHost host = TemperatureMap.gpuHost();
-        boolean useGpu = host != null && host.isInited();
-        if (!useGpu && rateTex == -1) {
-            return;
-        }
+        TherMapGpu host = TemperatureMap.gpuHost();
+        boolean useGpu = host != null;
 
         updateFullscreenQuad();
 
@@ -186,10 +191,6 @@ public final class HeatHazePost implements Disposable {
             }
         } else {
             shader.setUniformFloat(Uniforms.HeatHazeShader.u_useGpuHaze, 0f);
-            shader.setUniformTexture2d(Uniforms.HeatHazeShader.u_tempRate, (short) rateTex, 1);
-            shader.setUniformVec2f(Uniforms.HeatHazeShader.u_mask_origin, (float) maskLoX, (float) maskLoY);
-            shader.setUniformVec2f(Uniforms.HeatHazeShader.u_mask_cells, (float) texCapW, (float) texCapH);
-            shader.setUniformVec2f(Uniforms.HeatHazeShader.u_region_cells, (float) regionW, (float) regionH);
         }
 
         glBindVertexArray(fullscreenVao);
@@ -262,7 +263,7 @@ public final class HeatHazePost implements Disposable {
 
     private void buildBlockQuads() {
         blockVertCount = 0;
-        if (regionW <= 0 || regionH <= 0 || rateData == null) {
+        if (regionW <= 0 || regionH <= 0 || rateData == null || rateData.length < regionW * regionH) {
             return;
         }
         float camX = camera.position.xf();
@@ -278,11 +279,9 @@ public final class HeatHazePost implements Disposable {
         int stride = cells > MAX_BLOCK_CELLS ? Math.max(1, (int) Math.ceil(Math.sqrt((double) cells / MAX_BLOCK_CELLS))) : 1;
         int capacity = ((int) Math.min(cells, (long) MAX_BLOCK_CELLS)
                 + (stride > 1 ? regionW + regionH : 0)) * 30;
-        if (blockVertices == null || blockVertices.length < capacity) {
-            blockVertices = new float[capacity];
-        }
-        float[] v = blockVertices;
-        int p = 0;
+        ensureBlockCapacity(capacity);
+        MemorySegment v = blockVertices;
+        long p = 0;
         for (int j = 0; j < regionH; j += stride) {
             int by = minY + j;
             float vy0 = (by - wy) / wh;
@@ -290,11 +289,12 @@ public final class HeatHazePost implements Disposable {
             float ny0 = (by - camY) * sy;
             float ny1 = (by + 1 - camY) * sy;
             for (int i = 0; i < regionW; i += stride) {
-                float intensity = rateData[j * regionW + i];
-                if (intensity <= VIS_CUT) {
+                short intensityQ = rateData[j * regionW + i];
+                if (intensityQ <= VIS_CUT_Q) {
                     continue;
                 }
-                if (p + 5 > v.length) {
+                float intensity = intensityQ * INV_RATE_SCALE;
+                if (p + 30 > blockCapacity) {
                     break;
                 }
                 int bx = minX + i;
@@ -302,31 +302,68 @@ public final class HeatHazePost implements Disposable {
                 float u1 = (bx + 1 - wx) / ww;
                 float nx0 = (bx - camX) * sx;
                 float nx1 = (bx + 1 - camX) * sx;
-                v[p++] = nx0; v[p++] = ny0; v[p++] = u0; v[p++] = vy0; v[p++] = intensity;
-                v[p++] = nx1; v[p++] = ny0; v[p++] = u1; v[p++] = vy0; v[p++] = intensity;
-                v[p++] = nx0; v[p++] = ny1; v[p++] = u0; v[p++] = vy1; v[p++] = intensity;
-                v[p++] = nx1; v[p++] = ny0; v[p++] = u1; v[p++] = vy0; v[p++] = intensity;
-                v[p++] = nx1; v[p++] = ny1; v[p++] = u1; v[p++] = vy1; v[p++] = intensity;
-                v[p++] = nx0; v[p++] = ny1; v[p++] = u0; v[p++] = vy1; v[p++] = intensity;
+                BLOCK_VERTEX.set(v, p++, nx0);
+                BLOCK_VERTEX.set(v, p++, ny0);
+                BLOCK_VERTEX.set(v, p++, u0);
+                BLOCK_VERTEX.set(v, p++, vy0);
+                BLOCK_VERTEX.set(v, p++, intensity);
+                BLOCK_VERTEX.set(v, p++, nx1);
+                BLOCK_VERTEX.set(v, p++, ny0);
+                BLOCK_VERTEX.set(v, p++, u1);
+                BLOCK_VERTEX.set(v, p++, vy0);
+                BLOCK_VERTEX.set(v, p++, intensity);
+                BLOCK_VERTEX.set(v, p++, nx0);
+                BLOCK_VERTEX.set(v, p++, ny1);
+                BLOCK_VERTEX.set(v, p++, u0);
+                BLOCK_VERTEX.set(v, p++, vy1);
+                BLOCK_VERTEX.set(v, p++, intensity);
+                BLOCK_VERTEX.set(v, p++, nx1);
+                BLOCK_VERTEX.set(v, p++, ny0);
+                BLOCK_VERTEX.set(v, p++, u1);
+                BLOCK_VERTEX.set(v, p++, vy0);
+                BLOCK_VERTEX.set(v, p++, intensity);
+                BLOCK_VERTEX.set(v, p++, nx1);
+                BLOCK_VERTEX.set(v, p++, ny1);
+                BLOCK_VERTEX.set(v, p++, u1);
+                BLOCK_VERTEX.set(v, p++, vy1);
+                BLOCK_VERTEX.set(v, p++, intensity);
+                BLOCK_VERTEX.set(v, p++, nx0);
+                BLOCK_VERTEX.set(v, p++, ny1);
+                BLOCK_VERTEX.set(v, p++, u0);
+                BLOCK_VERTEX.set(v, p++, vy1);
+                BLOCK_VERTEX.set(v, p++, intensity);
             }
         }
-        blockVertCount = p / 5;
+        blockVertCount = (int) (p / 5);
+    }
+
+    private void ensureBlockCapacity(int floats) {
+        if (blockVertices != null && blockCapacity >= floats) {
+            return;
+        }
+        Arena nextArena = Arena.ofShared();
+        MemorySegment nextVertices;
+        try {
+            nextVertices = nextArena.allocate(ValueLayout.JAVA_FLOAT, floats);
+        } catch (Throwable t) {
+            nextArena.close();
+            throw t;
+        }
+        Arena oldArena = blockArena;
+        blockArena = nextArena;
+        blockVertices = nextVertices;
+        blockCapacity = floats;
+        if (oldArena != null) {
+            oldArena.close();
+        }
     }
 
     private void uploadBlockQuads() {
         if (blockVertCount == 0 || blockVertices == null) {
             return;
         }
-        int floats = blockVertCount * 5;
-        if (blockUploadBuf == null || blockUploadBuf.capacity() < floats) {
-            blockUploadBuf = BufferUtils.createFloatBuffer(floats);
-        }
-        var buf = blockUploadBuf;
-        buf.clear().put(blockVertices, 0, floats).flip();
-
-        glBindBuffer(GL_ARRAY_BUFFER, blockVbo);
-        glBufferData(GL_ARRAY_BUFFER, buf, GL_DYNAMIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        long bytes = (long) blockVertCount * 5 * Float.BYTES;
+        OpenGL.setBufferData(blockVbo, GL_ARRAY_BUFFER, blockVertices.asSlice(0, bytes), GL_DYNAMIC_DRAW);
     }
 
     private void updateFullscreenQuad() {
@@ -375,14 +412,16 @@ public final class HeatHazePost implements Disposable {
         glBindBuffer(GL_ARRAY_BUFFER, 0);
     }
 
-    public void updateCpu(float dt) {
+    public synchronized void updateCpu(float dt) {
         if (!enabled || !(gameScene instanceof PlayGameScene)) {
             active = false;
+            clearHazeRegion();
             return;
         }
         elapsed += dt / Time.ONE_SECOND;
         active = false;
         if (player == null || world == null) {
+            clearHazeRegion();
             return;
         }
 
@@ -393,6 +432,7 @@ public final class HeatHazePost implements Disposable {
         int needW = (int) Math.ceil(region.x + region.width) - loX;
         int needH = (int) Math.ceil(region.y + region.height) - loY;
         if (needW <= 0 || needH <= 0) {
+            clearHazeRegion();
             return;
         }
 
@@ -405,35 +445,48 @@ public final class HeatHazePost implements Disposable {
         boundsY = region.y;
         boundsW = region.width;
         boundsH = region.height;
-        maskLoX = loX;
-        maskLoY = loY;
 
-        TempMapGpuHost host = TemperatureMap.gpuHost();
-        if (host != null && host.isInited()) {
+        TherMapGpu host = TemperatureMap.gpuHost();
+        if (host != null) {
+            host.setHazeRegion(loX, loY, needW, needH);
             active = true;
+            rateData = null;
             return;
         }
 
         long profCompute = ScopeProfiler.begin();
         try {
             if (rateData == null || rateData.length < w * h) {
-                rateData = new float[w * h];
+                rateData = new short[w * h];
             }
             if (holdData == null || holdData.length < w * h) {
-                holdData = new float[w * h];
+                holdData = new short[w * h];
             }
 
             float holdDecay = (float) Math.exp(-(dt / Time.ONE_SECOND) / HOLD_TAU_SECONDS);
 
             boolean any = false;
             int idx = 0;
+            int worldMinI = Math.clamp(-loX, 0, w);
+            int worldMaxI = Math.clamp(world.sizeX - loX, 0, w);
+            boolean hasWorldColumns = worldMinI < worldMaxI;
 
             for (int j = 0; j < h; j++) {
                 int by = loY + j;
-                for (int i = 0; i < w; i++) {
-                    int bx = loX + i;
-                    float intensity = 0f;
-                    if (world.inBounds(bx, by)) {
+                int i = 0;
+                if (hasWorldColumns && by >= 0 && by < world.sizeY) {
+                    for (; i < worldMinI; i++) {
+                        short held = decayRate(holdData[idx], holdDecay);
+                        holdData[idx] = held;
+                        rateData[idx] = held;
+                        if (held > VIS_CUT_Q) {
+                            any = true;
+                        }
+                        idx++;
+                    }
+                    for (; i < worldMaxI; i++) {
+                        int bx = loX + i;
+                        float intensity = 0f;
                         Block.Type cellType = world.getBlockType(bx, by);
                         if (cellType == Block.Type.GAS || cellType == Block.Type.WALKABLE) {
                             float rate = Math.abs(TemperatureMap.getTempChangeRate(bx, by));
@@ -441,12 +494,22 @@ public final class HeatHazePost implements Disposable {
 
                             intensity = Math.max(rate <= RATE_LOW ? 0f : Math.min((rate - RATE_LOW) / (RATE_HIGH - RATE_LOW), 1f), cellTemp <= HEMPM_FLOOR_TEMP ? 0f : Math.min((cellTemp - HEMPM_FLOOR_TEMP) / HEMPM_TEMP_RAMP, 1f));
                         }
+                        short intensityQ = quantizeRate(intensity);
+                        short held = decayRate(holdData[idx], holdDecay);
+                        short next = (short) Math.max(intensityQ, held);
+                        holdData[idx] = next;
+                        rateData[idx] = next;
+                        if (next > VIS_CUT_Q) {
+                            any = true;
+                        }
+                        idx++;
                     }
-                    float held = holdData[idx] * holdDecay;
-                    holdData[idx] = Math.max(intensity, held);
-                    rateData[idx] = holdData[idx];
-
-                    if (rateData[idx] > VIS_CUT) {
+                }
+                for (; i < w; i++) {
+                    short held = decayRate(holdData[idx], holdDecay);
+                    holdData[idx] = held;
+                    rateData[idx] = held;
+                    if (held > VIS_CUT_Q) {
                         any = true;
                     }
                     idx++;
@@ -465,85 +528,26 @@ public final class HeatHazePost implements Disposable {
         minY = loY;
     }
 
-    public void updateGpu() {
-        if (!active) {
-            return;
+    static short quantizeRate(float value) {
+        if (!(value > 0f)) {
+            return 0;
         }
-        TempMapGpuHost host = TemperatureMap.gpuHost();
-        if (host != null && host.isInited()) {
-            return;
+        if (value >= 1f) {
+            return (short) RATE_SCALE;
         }
-        long profUpload = ScopeProfiler.begin();
-        try {
-            ensureRateTexture(regionW, regionH);
-            uploadRate();
-        } finally {
-            ScopeProfiler.end("cpu.heatHaze.upload", profUpload);
-        }
+        return (short) Math.round(value * RATE_SCALE);
     }
 
-    private void ensureRateTexture(int w, int h) {
-        regionW = w;
-        regionH = h;
-        int targetW = texCapW == 0 ? Math.min(w + MASK_DRIFT_PAD, MAX_MASK_CELLS) : w;
-        int targetH = texCapH == 0 ? Math.min(h + MASK_DRIFT_PAD, MAX_MASK_CELLS) : h;
-        if (texCapW < targetW || texCapH < targetH) {
-            texCapW = Math.max(texCapW, targetW);
-            texCapH = Math.max(texCapH, targetH);
-            int size = texCapW * texCapH;
-            if (rateBytes == null || rateBytes.byteSize() < size) {
-                if (rateArena != null) {
-                    rateArena.close();
-                }
-                rateArena = Arena.ofShared();
-                rateBytes = rateArena.allocate(size);
-            }
-            if (rateTex != -1) {
-                OpenGL.deleteHandle(rateTex);
-                glDeleteTextures(rateTex);
-            }
-            rateTex = OpenGL.createTextures(GL_TEXTURE_2D);
-            OpenGL.bindTexture(GL_TEXTURE_2D, rateTex);
-            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_BASE_LEVEL, 0);
-            OpenGL.textureParameteri(GL_TEXTURE_2D, rateTex, GL_TEXTURE_MAX_LEVEL, 0);
-            OpenGL.texStorage2D(GL_TEXTURE_2D, rateTex, 1, GL_R8, texCapW, texCapH);
-            OpenGL.bindTexture(GL_TEXTURE_2D, 0);
-            OpenGL.saveHandle(rateTex);
-        }
-    }
-
-    private void uploadRate() {
-        int size = regionW * regionH;
-        for (int i = 0; i < size; i++) {
-            float v = rateData[i];
-            rateBytes.setAtIndex(ValueLayout.JAVA_BYTE, i, v >= 1f ? (byte) 255 : (byte) (v * 255f + 0.5f));
-        }
-
-        OpenGL.bindTexture(GL_TEXTURE_2D, rateTex);
-        // Строки упакованы плотно (1 байт на пиксель): при regionW % 4 != 0 дефолтное
-        // выравнивание 4 заставило бы драйвер ждать padding и читать за границей среза.
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        OpenGL.texSubImage2D(GL_TEXTURE_2D, rateTex, 0, 0, 0, regionW, regionH, GL_RED, GL_UNSIGNED_BYTE, rateBytes.asSlice(0, size));
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        OpenGL.bindTexture(GL_TEXTURE_2D, 0);
+    static short decayRate(short value, float decay) {
+        int decayed = Math.round(value * decay);
+        return (short) Math.clamp(decayed, 0, RATE_SCALE);
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         if (fbo != null) {
             fbo.close();
             fbo = null;
-        }
-        if (rateTex != -1) {
-            OpenGL.deleteHandle(rateTex);
-            glDeleteTextures(rateTex);
-            rateTex = -1;
-            texCapW = 0;
-            texCapH = 0;
         }
         if (fullscreenVao != 0) {
             glDeleteVertexArrays(fullscreenVao);
@@ -562,12 +566,11 @@ public final class HeatHazePost implements Disposable {
             blockVbo = 0;
         }
         blockVertices = null;
-        blockUploadBuf = null;
+        blockCapacity = 0;
         blockVertCount = 0;
-        if (rateArena != null) {
-            rateArena.close();
-            rateArena = null;
-            rateBytes = null;
+        if (blockArena != null) {
+            blockArena.close();
+            blockArena = null;
         }
     }
 }

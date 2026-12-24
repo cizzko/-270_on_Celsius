@@ -4,17 +4,14 @@ import core.GameState;
 import core.Global;
 import core.World.Weather.Sun;
 import core.g2d.Lines;
-import core.math.Point2i;
-import core.math.TmpShapes;
+import core.math.AABB;
 import core.util.Debug;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
+import core.util.ScopeProfiler;
 
 import java.util.Arrays;
 
 import static core.Global.*;
 import static core.WorldCoordinates.*;
-import static core.graphic.WorldDrawing.viewport;
 import static core.math.MathUtil.lerp;
 import static java.lang.Math.*;
 
@@ -22,15 +19,15 @@ public final class ShadowMap {
 
     private static final Color sunFade = new Color(0xFF0000);
 
-    private static final Logger log = LogManager.getLogger(ShadowMap.class);
-
     static byte[] light, tmp;
-    static float[] dyn;
+    static byte[] skyCol;
+    static byte[] dyn;
     static int[] dynTouched;
     static int dynTouchedCount;
     static byte[] tileTrans, tileEmission; // исходные от блоков; числовые проценты [0,100]
     static byte[] trans, diffusion;        // предвычисленные значения
     static short[] lightHeightMap;
+    static boolean heightsInitialized;
 
     static int rows = 0, cols = 0;
     static short minX, minY, maxX, maxY;
@@ -45,6 +42,7 @@ public final class ShadowMap {
     static final float FALLOFF_SOLID;          // в твёрдом блоке гаснет быстро
 
     static final float MIN_LIGHT = 10 / 255f;
+    static final int MIN_LIGHT_Q = 10; // тот же порог в Q8 (byte 0..255)
 
     // Радиус влияния одного источника (в блоках)
     static int LIGHT_RADIUS;
@@ -52,12 +50,19 @@ public final class ShadowMap {
     static final float SOLID_VISIBLE_DEPTH = 0.95f;
     static float VISIBLE_THRESHOLD = 0.42f;
 
+    private static final int[] GRAY_RGBA = new int[256];
+
     static final int MARGIN = 42;
-    static final Point2i lastCameraPos = new Point2i(-1, -1);
+    private static final AABB viewport = new AABB();
+    private static final long SKY_CHECK_INTERVAL_NS = 50_000_000L; // не чаще 20 Гц
+    private static long lastSkyCheckNs;
 
     static {
         FALLOFF_SOLID = (float) pow(VISIBLE_THRESHOLD, 1.0 / SOLID_VISIBLE_DEPTH);
         LIGHT_RADIUS = (int) ceil(log(MIN_LIGHT) / log(FALLOFF_AIR));
+        for (int i = 0; i < GRAY_RGBA.length; i++) {
+            GRAY_RGBA[i] = Color.rgba8888(i, i, i, 255);
+        }
     }
 
     static int pos2index(int x, int y) {
@@ -104,54 +109,54 @@ public final class ShadowMap {
     }
 
     public static void updateByCameraMove() {
-        var camPos = camera.position;
-        var newCameraPos = TmpShapes.p1.set(toBlock(camPos.x), toBlock(camPos.y));
-
-        if (dirty || !newCameraPos.equals(lastCameraPos)) {
-            dirty = false;
-
-            lastCameraPos.set(newCameraPos);
-
-            updateViewport();
-
-            long t = System.currentTimeMillis();
-            recalcRegion(minX, minY, maxX, maxY);
-            log.trace("ShadowMap(ByCameraMove): {}ms",
-                    System.currentTimeMillis() - t);
-        }
+        // Пересчёт отложен до updateIfDirty(): он сам сравнит viewport и пересчитает свет,
+        // если камера/окно действительно сдвинули или изменили видимую область.
     }
 
-    private static void updateViewport() {
+    private static boolean updateViewport() {
         camera.boundsTo(viewport);
         viewport.floorToBlock();
         viewport.clampToWorldMargin(MARGIN);
 
-        minX = (short) viewport.minX;
-        minY = (short) viewport.minY;
-        maxX = (short) viewport.maxX;
-        maxY = (short) viewport.maxY;
+        short newMinX = (short) viewport.minX;
+        short newMinY = (short) viewport.minY;
+        short newMaxX = (short) viewport.maxX;
+        short newMaxY = (short) viewport.maxY;
 
-        int newRows = maxY - minY + 1;
-        int newCols = maxX - minX + 1;
+        int newRows = newMaxY - newMinY + 1;
+        int newCols = newMaxX - newMinX + 1;
 
-        if (newRows != rows || newCols != cols) {
+        boolean sizeChanged = newRows != rows || newCols != cols;
+        boolean moved = newMinX != minX || newMinY != minY || newMaxX != maxX || newMaxY != maxY;
+
+        minX = newMinX;
+        minY = newMinY;
+        maxX = newMaxX;
+        maxY = newMaxY;
+
+        if (sizeChanged) {
             rows = newRows;
             cols = newCols;
             light = new byte[rows * cols];
             tmp   = new byte[rows * cols];
-            dyn   = new float[rows * cols];
+            dyn   = new byte[rows * cols];
             dynTouched = new int[rows * cols];
             dynTouchedCount = 0;
+            skyCol = new byte[cols];
         }
         ensureDynamic();
+        return sizeChanged || moved;
     }
 
     private static void ensureDynamic() {
         int need = rows * cols;
         if (dyn == null || dyn.length != need) {
-            dyn = new float[need];
+            dyn = new byte[need];
             dynTouched = new int[need];
             dynTouchedCount = 0;
+        }
+        if (skyCol == null || skyCol.length != cols) {
+            skyCol = new byte[cols];
         }
     }
 
@@ -175,28 +180,66 @@ public final class ShadowMap {
             return;
         }
 
-        // TODO сделать что-то умное учитывающее область которую ндо обновить
-        int x0 = minX;
-        int y0 = minY;
-        int x1 = maxX;
-        int y1 = maxY;
-        recalcRegion(x0, y0, x1, y1);
+        dirty = true;
     }
 
     private static void updateHeightsFromRange(int x0, int x1, int y0, int y1) {
-        // TODO необязательно все полоски проверять. Если y0 < старая высота, то можно пропустить
-        // для корректности, всё равно это почти бесплатно
-        Arrays.fill(lightHeightMap, x0, x1 + 1, (short)0);
-
-        var worl = world;
-        for (int x = x0; x <= x1; x++) {
-            for (int y = worl.sizeY - 1; y >= 0; y--) {
-                int idx = worl.pos2index(x, y);
-                if (tileTrans[worl.tiles[idx]] < 100) {
-                    lightHeightMap[x] = (short) y;
-                    break; // следующий x
-                }
+        if (x0 > x1 || y0 > y1) {
+            return;
+        }
+        long prof = ScopeProfiler.begin();
+        try {
+            if (!heightsInitialized) {
+                updateHeights();
+                return;
             }
+
+            final var worl = world;
+            final int sizeX = worl.sizeX;
+            final var tiles = worl.tiles;
+
+            for (int x = x0; x <= x1; x++) {
+                int oldH = lightHeightMap[x];
+                // Изменения ниже текущей вершины не могут её подвинуть.
+                if (y1 < oldH) {
+                    continue;
+                }
+
+                int newH = -1;
+                int idx = x + sizeX * y1;
+                // Сначала проверяем только затронутый диапазон — обычно это 1 клетка.
+                for (int y = y1; y >= y0; y--, idx -= sizeX) {
+                    if (tileTrans[tiles[idx]] < 100) {
+                        newH = y;
+                        break;
+                    }
+                }
+
+                if (newH < 0) {
+                    if (oldH < y0) {
+                        // Старая вершина ниже изменённого диапазона и не тронута.
+                        newH = oldH;
+                    } else {
+                        // Старая вершина была внутри изменённого диапазона и исчезла —
+                        // ищем следующую непрозрачную клетку ниже.
+                        int y = y0 - 1;
+                        idx = x + sizeX * y;
+                        for (; y >= 0; y--, idx -= sizeX) {
+                            if (tileTrans[tiles[idx]] < 100) {
+                                newH = y;
+                                break;
+                            }
+                        }
+                        if (newH < 0) {
+                            newH = 0;
+                        }
+                    }
+                }
+
+                lightHeightMap[x] = (short) newH;
+            }
+        } finally {
+            ScopeProfiler.end("cpu.shadow.heightsRange", prof);
         }
     }
 
@@ -205,12 +248,6 @@ public final class ShadowMap {
                 && minX <= maxX && minY <= maxY
                 && cols == maxX - minX + 1 && rows == maxY - minY + 1
                 && light.length >= cols * rows;
-    }
-
-    private static float lightAtClamped(int x, int y) {
-        int cx = Math.clamp(x, (int) minX, (int) maxX);
-        int cy = Math.clamp(y, (int) minY, (int) maxY);
-        return from_byte(light[pos2index(cx, cy)]);
     }
 
     public static Color getEntityColorTo(double x, double y, float width, float height, Color out) {
@@ -222,17 +259,25 @@ public final class ShadowMap {
 
         int x0 = toBlock(cx);
         int y0 = toBlock(y);
-
         int x1 = x0 + 1;
         int y1 = y0 + 1;
+
+        int cx0 = Math.clamp(x0, (int) minX, (int) maxX);
+        int cx1 = Math.clamp(x1, (int) minX, (int) maxX);
+        int cy0 = Math.clamp(y0, (int) minY, (int) maxY);
+        int cy1 = Math.clamp(y1, (int) minY, (int) maxY);
+        int ix0 = cx0 - minX;
+        int ix1 = cx1 - minX;
+        int row0 = (cy0 - minY) * cols;
+        int row1 = (cy1 - minY) * cols;
 
         float tX = toOffset(cx);
         float tY = toOffset(y);
 
-        float s00 = lightAtClamped(x0, y0); // Bottom-Left
-        float s10 = lightAtClamped(x1, y0); // Bottom-Right
-        float s01 = lightAtClamped(x0, y1); // Top-Left
-        float s11 = lightAtClamped(x1, y1); // Top-Right
+        float s00 = from_byte(light[row0 + ix0]); // Bottom-Left
+        float s10 = from_byte(light[row0 + ix1]); // Bottom-Right
+        float s01 = from_byte(light[row1 + ix0]); // Top-Left
+        float s11 = from_byte(light[row1 + ix1]); // Top-Right
 
         float lightBottom = lerp(s00, s10, tX);
         float lightTop    = lerp(s01, s11, tX);
@@ -243,181 +288,265 @@ public final class ShadowMap {
         return out;
     }
 
+    private static void recalcRegionProfiled(int rx0, int ry0, int rx1, int ry1) {
+        long prof = ScopeProfiler.begin();
+        try {
+            recalcRegion(rx0, ry0, rx1, ry1);
+        } finally {
+            ScopeProfiler.end("cpu.shadow.recalc", prof);
+        }
+    }
+
     private static void recalcRegion(int rx0, int ry0, int rx1, int ry1) {
         var light = ShadowMap.light;
 
-        buildDynamic();
-
-        for (int y = ry0; y <= ry1; y++) {
-            int row = cols * (y - minY);
-            for (int x = rx0; x <= rx1; x++) {
-                int i = row + (x - minX);
-                float result;
-                short tile = world.tiles[world.pos2index(x, y)];
-
-                float skyLight = skyLight(x);
-                float emission = normalize(tileEmission[tile]);
-                emission = max(emission, dyn[i]);
-                float sky = applySkyLight(x, y, skyLight);
-                if (sky > 0) result = max(sky, emission);
-                // else         result = max(adjacentLight(x, y, sky), emission);
-                else result = emission;
-
-                light[i] = to_byte(result);
-            }
+        long profDynamic = ScopeProfiler.begin();
+        try {
+            buildDynamic();
+        } finally {
+            ScopeProfiler.end("cpu.shadow.dynamic", profDynamic);
         }
+
+        long profBase = ScopeProfiler.begin();
+        try {
+            final var worl = world;
+            final var tiles = worl.tiles;
+            final int worldWidth = worl.sizeX;
+            final var heights = lightHeightMap;
+            final var emissionTable = tileEmission;
+            final var dynamic = ShadowMap.dyn;
+            final var sky = ShadowMap.skyCol;
+
+            // Небо зависит только от x — считаем один раз на колонку, а не на клетку.
+            for (int x = rx0; x <= rx1; x++) {
+                sky[x - minX] = to_byte(skyLight(x));
+            }
+
+            // Базовый проход: Q8 (0..255), без float.
+            for (int y = ry0; y <= ry1; y++) {
+                int wi = worldWidth * y + rx0;
+                int i = cols * (y - minY) + (rx0 - minX);
+                for (int x = rx0; x <= rx1; x++, wi++, i++) {
+                    int tile = tiles[wi];
+                    int emission = emissionTable[tile] & 0xFF;
+                    int dynLight = dynamic[i] & 0xFF;
+                    if (dynLight > emission) emission = dynLight;
+
+                    if (y >= heights[x]) {
+                        int skyLight = sky[x - minX] & 0xFF;
+                        light[i] = (byte) Math.max(skyLight, emission);
+                    } else {
+                        light[i] = (byte) emission;
+                    }
+                }
+            }
+        } finally {
+            ScopeProfiler.end("cpu.shadow.base", profBase);
+        }
+
+        long profPropagate = ScopeProfiler.begin();
+        try {
+            recalcPropagation(rx0, ry0, rx1, ry1);
+        } finally {
+            ScopeProfiler.end("cpu.shadow.propagate", profPropagate);
+        }
+
+        long profBlur = ScopeProfiler.begin();
+        try {
+            blurLightRegion(rx0, ry0, rx1, ry1);
+        } finally {
+            ScopeProfiler.end("cpu.shadow.blur", profBlur);
+        }
+    }
+
+    private static void recalcPropagation(int rx0, int ry0, int rx1, int ry1) {
+        var light = ShadowMap.light;
+        final var worl = world;
+        final var tiles = worl.tiles;
+        final int worldWidth = worl.sizeX;
+        final var transTable = trans;
+        final var diffusionTable = diffusion;
 
         // слева-сверху -> вправо-вниз
         for (int y = ry0; y <= ry1; y++) {
-            int row = cols * (y - minY);
-            for (int x = rx0; x <= rx1; x++) {
-                int i = row + (x - minX);
-                float v = from_byte(light[i]);
-                var tile = world.tiles[world.pos2index(x, y)];
-                float f = from_byte(trans[tile]);
+            int wi = worldWidth * y + rx0;
+            int i = cols * (y - minY) + (rx0 - minX);
+            for (int x = rx0; x <= rx1; x++, wi++, i++) {
+                int v = light[i] & 0xFF;
+                int tile = tiles[wi];
+                int f = transTable[tile] & 0xFF;
                 boolean mx = x > minX;
                 boolean my = y > minY;
                 if (mx) {
-                    float n = from_byte(light[i - 1]);
-                    if (n > MIN_LIGHT) v = max(v, n * f);
+                    int n = light[i - 1] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * f) / 255;
+                        if (c > v) v = c;
+                    }
                 }
                 if (my) {
-                    float n = from_byte(light[i - cols]);
-                    if (n > MIN_LIGHT) v = max(v, n * f);
+                    int n = light[i - cols] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * f) / 255;
+                        if (c > v) v = c;
+                    }
                 }
                 if (mx & my) {
-                    float n = from_byte(light[i - cols - 1]);
-                    if (n > MIN_LIGHT) v = max(v, n * from_byte(diffusion[tile]));
+                    int n = light[i - cols - 1] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * (diffusionTable[tile] & 0xFF)) / 255;
+                        if (c > v) v = c;
+                    }
                 }
-                light[i] = to_byte(v);
+                light[i] = (byte) v;
             }
         }
 
         // справа-снизу -> влево-вверх
         for (int y = ry1; y >= ry0; y--) {
-            int row = cols * (y - minY);
-            for (int x = rx1; x >= rx0; x--) {
-                int i = row + (x - minX);
-                float v = from_byte(light[i]);
-                var tile = world.tiles[world.pos2index(x, y)];
-                float f = from_byte(trans[tile]);
+            int wi = worldWidth * y + rx1;
+            int i = cols * (y - minY) + (rx1 - minX);
+            for (int x = rx1; x >= rx0; x--, wi--, i--) {
+                int v = light[i] & 0xFF;
+                int tile = tiles[wi];
+                int f = transTable[tile] & 0xFF;
                 boolean mx = x < maxX;
                 boolean my = y < maxY;
                 if (mx) {
-                    float n = from_byte(light[i + 1]);
-                    if (n > MIN_LIGHT) v = max(v, n * f);
+                    int n = light[i + 1] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * f) / 255;
+                        if (c > v) v = c;
+                    }
                 }
                 if (my) {
-                    float n = from_byte(light[i + cols]);
-                    if (n > MIN_LIGHT) v = max(v, n * f);
+                    int n = light[i + cols] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * f) / 255;
+                        if (c > v) v = c;
+                    }
                 }
                 if (mx & my) {
-                    float n = from_byte(light[i + cols + 1]);
-                    if (n > MIN_LIGHT) v = max(v, n * from_byte(diffusion[tile]));
+                    int n = light[i + cols + 1] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * (diffusionTable[tile] & 0xFF)) / 255;
+                        if (c > v) v = c;
+                    }
                 }
-                light[i] = to_byte(v);
+                light[i] = (byte) v;
             }
         }
 
         // справа-сверху -> влево-вниз
         for (int y = ry0; y <= ry1; y++) {
-            int row = cols * (y - minY);
-            for (int x = rx1; x >= rx0; x--) {
-                int i = row + (x - minX);
-                float v = from_byte(light[i]);
-                var tile = world.tiles[world.pos2index(x, y)];
-                float f = from_byte(trans[tile]);
+            int wi = worldWidth * y + rx1;
+            int i = cols * (y - minY) + (rx1 - minX);
+            for (int x = rx1; x >= rx0; x--, wi--, i--) {
+                int v = light[i] & 0xFF;
+                int tile = tiles[wi];
+                int f = transTable[tile] & 0xFF;
                 boolean mx = x < maxX;
                 boolean my = y > minY;
                 if (mx) {
-                    float n = from_byte(light[i + 1]);
-                    if (n > MIN_LIGHT) v = max(v, n * f);
+                    int n = light[i + 1] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * f) / 255;
+                        if (c > v) v = c;
+                    }
                 }
                 if (my) {
-                    float n = from_byte(light[i - cols]);
-                    if (n > MIN_LIGHT) v = max(v, n * f);
+                    int n = light[i - cols] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * f) / 255;
+                        if (c > v) v = c;
+                    }
                 }
                 if (mx & my) {
-                    float n = from_byte(light[i - cols + 1]);
-                    if (n > MIN_LIGHT) v = max(v, n * from_byte(diffusion[tile]));
+                    int n = light[i - cols + 1] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * (diffusionTable[tile] & 0xFF)) / 255;
+                        if (c > v) v = c;
+                    }
                 }
-                light[i] = to_byte(v);
+                light[i] = (byte) v;
             }
         }
 
         // слева-снизу -> вправо-вверх
         for (int y = ry1; y >= ry0; y--) {
-            int row = cols * (y - minY);
-            for (int x = rx0; x <= rx1; x++) {
-                int i = row + (x - minX);
-                float v = from_byte(light[i]);
-                var tile = world.tiles[world.pos2index(x, y)];
-                float f = from_byte(trans[tile]);
+            int wi = worldWidth * y + rx0;
+            int i = cols * (y - minY) + (rx0 - minX);
+            for (int x = rx0; x <= rx1; x++, wi++, i++) {
+                int v = light[i] & 0xFF;
+                int tile = tiles[wi];
+                int f = transTable[tile] & 0xFF;
                 boolean mx = x > minX;
                 boolean my = y < maxY;
                 if (mx) {
-                    float n = from_byte(light[i - 1]);
-                    if (n > MIN_LIGHT) v = max(v, n * f);
+                    int n = light[i - 1] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * f) / 255;
+                        if (c > v) v = c;
+                    }
                 }
                 if (my) {
-                    float n = from_byte(light[i + cols]);
-                    if (n > MIN_LIGHT) v = max(v, n * f);
+                    int n = light[i + cols] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * f) / 255;
+                        if (c > v) v = c;
+                    }
                 }
                 if (mx & my) {
-                    float n = from_byte(light[i + cols - 1]);
-                    if (n > MIN_LIGHT) v = max(v, n * from_byte(diffusion[tile]));
+                    int n = light[i + cols - 1] & 0xFF;
+                    if (n > MIN_LIGHT_Q) {
+                        int c = (n * (diffusionTable[tile] & 0xFF)) / 255;
+                        if (c > v) v = c;
+                    }
                 }
-                light[i] = to_byte(v);
+                light[i] = (byte) v;
             }
         }
-
-        blurLightRegion(rx0, ry0, rx1, ry1);
     }
 
     private static void blurLightRegion(int rx0, int ry0, int rx1, int ry1) {
         var src = ShadowMap.light;
         var tmp = ShadowMap.tmp;
-        Arrays.fill(tmp, (byte)0);
 
         for (int y = ry0; y <= ry1; y++) {
-            int row = cols * (y - minY);
-            for (int x = rx0; x <= rx1; x++) {
-                int i = row + (x - minX);
-
-                float sum = from_byte(src[i]) * 4f;
-                float w = 4f;
+            int i = cols * (y - minY) + (rx0 - minX);
+            for (int x = rx0; x <= rx1; x++, i++) {
+                int sum = (src[i] & 0xFF) * 4;
+                int w = 4;
 
                 if (x > minX) {
-                    sum += from_byte(src[i - 1]) * 2f;
-                    w += 2f;
+                    sum += (src[i - 1] & 0xFF) * 2;
+                    w += 2;
                 }
                 if (x < maxX) {
-                    sum += from_byte(src[i + 1]) * 2f;
-                    w += 2f;
+                    sum += (src[i + 1] & 0xFF) * 2;
+                    w += 2;
                 }
 
-                tmp[i] = to_byte(sum / w);
+                tmp[i] = (byte) (sum / w);
             }
         }
 
         for (int y = ry0; y <= ry1; y++) {
-            int row = cols * (y - minY);
-            for (int x = rx0; x <= rx1; x++) {
-                int i = row + (x - minX);
-
-                float sum = from_byte(tmp[i]) * 4f;
-                float w = 4f;
+            int i = cols * (y - minY) + (rx0 - minX);
+            for (int x = rx0; x <= rx1; x++, i++) {
+                int sum = (tmp[i] & 0xFF) * 4;
+                int w = 4;
 
                 if (y > minY) {
-                    sum += from_byte(tmp[i - cols]) * 2f;
-                    w += 2f;
+                    sum += (tmp[i - cols] & 0xFF) * 2;
+                    w += 2;
                 }
                 if (y < maxY) {
-                    sum += from_byte(tmp[i + cols]) * 2f;
-                    w += 2f;
+                    sum += (tmp[i + cols] & 0xFF) * 2;
+                    w += 2;
                 }
 
-                light[i] = to_byte(sum / w);
+                light[i] = (byte) (sum / w);
             }
         }
     }
@@ -425,6 +554,9 @@ public final class ShadowMap {
 
     public static void init() {
         lightHeightMap = new short[world.sizeX];
+        heightsInitialized = false;
+        dirty = true;
+        lastSkyCheckNs = 0L;
 
         var blkRegistry = Global.content.blocksRegistry;
         var blocks = blkRegistry.values();
@@ -438,7 +570,7 @@ public final class ShadowMap {
             var block = blocks[tileId];
             float tran = normalize(block.lightTransmission);
             tileTrans[tileId]     = block.lightTransmission;
-            tileEmission[tileId]  = block.lightEmission;
+            tileEmission[tileId]  = to_byte(normalize(block.lightEmission));
 
             if (tileId == 0) {
                 float range       = (float)pow(FALLOFF_AIR, SQRT2); // [0,1]
@@ -453,7 +585,11 @@ public final class ShadowMap {
         }
     }
 
-    static byte  to_byte(float val)  { return (byte) (unjava_clamp(val) * 0xff); }
+    static int to_q(float val) {
+        return (int) (unjava_clamp(val) * 0xff);
+    }
+
+    static byte  to_byte(float val)  { return (byte) to_q(val); }
     static float from_byte(byte val) { return (float)Byte.toUnsignedInt(val) / 0xff; }
 
     @SuppressWarnings("MathClampMigration")
@@ -486,13 +622,18 @@ public final class ShadowMap {
         if (len <= 0.01f) {
             return;
         }
-        int steps = Math.max(1, (int) Math.ceil(len / 0.3f));
-        for (int i = 0; i <= steps; i++) {
-            float t = (float) i / steps;
-            float power = intensity * Lines.linkLightProfile(t);
-            if (power > 0f) {
-                out.add(x0 + dx * t, y0 + dy * t, power);
+        long prof = ScopeProfiler.begin();
+        try {
+            int steps = Math.max(1, (int) Math.ceil(len / 0.3f));
+            for (int i = 0; i <= steps; i++) {
+                float t = (float) i / steps;
+                float power = intensity * Lines.linkLightProfile(t);
+                if (power > 0f) {
+                    out.add(x0 + dx * t, y0 + dy * t, power);
+                }
             }
+        } finally {
+            ScopeProfiler.end("cpu.shadow.beam", prof);
         }
     }
 
@@ -502,7 +643,7 @@ public final class ShadowMap {
         }
         ensureDynamic();
         for (int k = 0; k < dynTouchedCount; k++) {
-            dyn[dynTouched[k]] = 0f;
+            dyn[dynTouched[k]] = 0;
         }
         dynTouchedCount = 0;
 
@@ -514,7 +655,11 @@ public final class ShadowMap {
     }
 
     private static final Emitter EMITTER = (wx, wy, power) -> {
-        if (!(power > 0f)) {
+        if (power <= 0f) {
+            return;
+        }
+        int q = to_q(power);
+        if (q <= 0) {
             return;
         }
         int bx = (int) floor(wx);
@@ -523,17 +668,17 @@ public final class ShadowMap {
             return;
         }
         int i = pos2index(bx, by);
-        float cur = dyn[i];
-        if (cur >= power) {
+        int cur = dyn[i] & 0xFF;
+        if (cur >= q) {
             return;
         }
-        if (cur <= 0f) {
+        if (cur == 0) {
             if (dynTouchedCount >= dynTouched.length) {
                 return;
             }
             dynTouched[dynTouchedCount++] = i;
         }
-        dyn[i] = power;
+        dyn[i] = (byte) q;
     };
 
     public static void setSunFade(int rgba8888) {
@@ -548,51 +693,104 @@ public final class ShadowMap {
         dirty = value;
     }
 
-    public static Color getColorTo(int x, int y, Color out) {
-        if (!isReady() || !inBounds(x, y)) {
-            out.set(Color.WHITE);
-            return out;
+    /**
+     * Сырой байт света [0..255] без клампа MIN_LIGHT.
+     * @return -1, если карта ещё не готова или координаты вне viewport
+     */
+    public static int rawLightByte(int x, int y) {
+        if (light == null || x < minX || x > maxX || y < minY || y > maxY) {
+            return -1;
         }
-        float l = from_byte(light[pos2index(x, y)]);
-        int gray = Color.toInt(max(MIN_LIGHT, l));
-        out.set(gray, gray, gray, 255);
+        return light[(x - minX) + cols * (y - minY)] & 0xFF;
+    }
+
+    /** Байт света для рендера: MIN_LIGHT_Q-кламп, вне карты — белый (255). */
+    public static int lightByte(int x, int y) {
+        int l = rawLightByte(x, y);
+        return l < 0 ? 255 : Math.max(MIN_LIGHT_Q, l);
+    }
+
+    /** Готовый RGBA8888 из палитры серого с клампом MIN_LIGHT_Q. */
+    public static int lightRgba(int x, int y) {
+        int l = rawLightByte(x, y);
+        return GRAY_RGBA[l < 0 ? 255 : Math.max(MIN_LIGHT_Q, l)];
+    }
+
+    /** RGBA8888 из палитры серого без клампа света. */
+    public static int rawLightRgba(int x, int y) {
+        int l = rawLightByte(x, y);
+        return GRAY_RGBA[l < 0 ? 255 : l];
+    }
+
+    /** RGBA8888 для произвольного Q8-значения серого 0..255. */
+    public static int grayRgba(int value) {
+        return GRAY_RGBA[value & 0xFF];
+    }
+
+    public static Color getColorTo(int x, int y, Color out) {
+        out.setRgba8888(lightRgba(x, y));
         return out;
     }
 
     public static Color rawColorTo(int x, int y, Color out) {
-        if (!isReady() || !inBounds(x, y)) {
-            out.set(Color.WHITE);
-            return out;
-        }
-        int maxLight = Byte.toUnsignedInt(light[pos2index(x, y)]);
-        out.set(maxLight, maxLight, maxLight, 255);
+        out.setRgba8888(rawLightRgba(x, y));
         return out;
     }
 
     public static void updateHeights() {
-        Arrays.fill(lightHeightMap, (short)0); // для корректности, всё равно это почти бесплатно
+        long prof = ScopeProfiler.begin();
+        try {
+            if (lightHeightMap == null || lightHeightMap.length != world.sizeX) {
+                lightHeightMap = new short[world.sizeX];
+            }
+            Arrays.fill(lightHeightMap, (short)0); // для корректности, всё равно это почти бесплатно
 
-        var worl = world;
-        for (int x = 0; x < worl.sizeX; x++) {
-            for (int y = worl.sizeY - 1; y >= 0; y--) {
-                int idx = worl.pos2index(x, y);
-                if (tileTrans[worl.tiles[idx]] < 100) {
-                    lightHeightMap[x] = (short) y;
-                    break; // следующий x
+            var worl = world;
+            final int sizeX = worl.sizeX;
+            final int sizeY = worl.sizeY;
+            final var tiles = worl.tiles;
+            final var heights = lightHeightMap;
+
+            int idx = 0;
+            for (int y = 0; y < sizeY; y++) {
+                for (int x = 0; x < sizeX; x++, idx++) {
+                    if (tileTrans[tiles[idx]] < 100) {
+                        heights[x] = (short) y;
+                    }
                 }
             }
+            heightsInitialized = true;
+            dirty = true;
+        } finally {
+            ScopeProfiler.end("cpu.shadow.heightsFull", prof);
         }
     }
 
-    public static void updateIfDirty() {
-        if (dirty) {
-            dirty = false;
-
-            updateViewport();
-
-            long t = System.currentTimeMillis();
-            recalcRegion(minX, minY, maxX, maxY);
-            log.trace("ShadowMap(ByDirty): {}ms", System.currentTimeMillis() - t);
+    private static boolean skyChanged() {
+        if (skyCol == null || skyCol.length != cols) {
+            return true;
         }
+        long now = System.nanoTime();
+        if (now - lastSkyCheckNs < SKY_CHECK_INTERVAL_NS) {
+            return false;
+        }
+        lastSkyCheckNs = now;
+        for (int x = minX; x <= maxX; x++) {
+            if ((skyCol[x - minX] & 0xFF) != to_q(skyLight(x))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void updateIfDirty() {
+        boolean viewportChanged = updateViewport();
+        if (!dirty && !viewportChanged && !skyChanged()) {
+            return;
+        }
+        dirty = false;
+
+        recalcRegionProfiled(minX, minY, maxX, maxY);
+        lastSkyCheckNs = System.nanoTime();
     }
 }

@@ -11,8 +11,7 @@ layout(std430, binding = 6) buffer VxOut { float vxOut[]; };
 layout(std430, binding = 7) buffer VyOut { float vyOut[]; };
 layout(std430, binding = 8) readonly buffer Conductivity { uint condWords[]; };
 layout(std430, binding = 9) readonly buffer Capacity { uint capWords[]; };
-layout(std430, binding = 10) readonly buffer Surf { uint surfBits[]; };
-layout(std430, binding = 11) readonly buffer SurfacesY { int surfaceY[]; };
+layout(std430, binding = 11) readonly buffer SurfacesY { uint surfaceYWords[]; };
 layout(std430, binding = 12) readonly buffer Emis { uint emisBytes[]; };
 layout(std430, binding = 13) readonly buffer Albedo { uint albedoBytes[]; };
 layout(std430, binding = 14) readonly buffer SunFactor { uint sunFactorBytes[]; };
@@ -30,6 +29,10 @@ bool isSolid(int idx) {
 }
 bool isMasked(int idx) {
     return ((maskBits[idx >> 5] >> uint(idx & 31)) & 1u) != 0u;
+}
+int surfaceYAt(int x) {
+    uint word = surfaceYWords[x >> 1];
+    return int((word >> uint((x & 1) << 4)) & 0xFFFFu);
 }
 float emissivityAt(int idx) {
     return float((emisBytes[idx >> 2] >> uint((idx & 3) << 3)) & 0xFFu) / 100.0;
@@ -72,6 +75,7 @@ void main() {
     int rightX = wx == w - 1 ? 0 : wx + 1;
     int idxL = yy * w + leftX;
     int idxR = yy * w + rightX;
+    int localSurfaceY = surfaceYAt(wx);
 
     precise float capA = capOf(capAt(idx));
     precise float condA = float(condAt(idx));
@@ -106,14 +110,14 @@ void main() {
         currentT = 0.0;
     }
 
-    if (u_useAtmos && !isSolid(idx) && yy >= surfaceY[wx]) {
+    if (u_useAtmos && !isSolid(idx) && yy >= localSurfaceY) {
         precise float atmosHeightFraction = float(double(y) / double(h - 1));
         precise float heightFactor = atmosHeightFraction * atmosHeightFraction;
         precise float cooling = u_atmosRate * heightFactor * (currentT - u_spaceTemp) * u_dt;
         currentT = max(currentT - cooling, u_spaceTemp);
     }
 
-    if (((surfBits[idx >> 5] >> uint(idx & 31)) & 1u) != 0u) {
+    if (yy == localSurfaceY - 1 && isSolid(idx)) {
         if (u_useRad) {
             precise float tKelvin = max(currentT + 270.0, 1.0);
             precise float t2 = tKelvin * tKelvin;
@@ -177,9 +181,8 @@ void main() {
         nextVy = fma(currentT, u_buoyancyK, vySum * invVCount) * u_damping;
     }
 
-    if (u_gravityStrength != 0.0) {
-        nextVy += u_gravityStrength;
-    }
+    nextVy += u_gravityStrength;
+
     if (yy > 0 && nextVy < 0.0 && isSolid((yy - 1) * w + wx)) {
         precise float fallSpeed = abs(nextVy);
         nextVy = 0.0;

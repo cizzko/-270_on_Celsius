@@ -93,17 +93,7 @@ public final class TemperatureMapDebug {
 
     /// Пересчитывает surfaces[x] = y клетки воздуха сразу над самым верхним твёрдым блоком.
     public static void computeSurfaces(World w) {
-        for (int x = 0; x < w.sizeX; x++) {
-            int surfaceY = 0;
-            for (int y = w.sizeY - 1; y >= 0; y--) {
-                Block block = w.getBlock(x, y);
-                if (block != null && block.type == Block.Type.SOLID) {
-                    surfaceY = y + 1;
-                    break;
-                }
-            }
-            w.surfaces[x] = surfaceY;
-        }
+        w.recomputeSurfaces();
     }
 
     /// Инициализирует TemperatureMap под текущий Global.world в CPU-режиме.
@@ -117,16 +107,13 @@ public final class TemperatureMapDebug {
         TemperatureMap.setUseHeadlessBlockCache(true);
         TemperatureMap.headlessBlockById.clear();
         for (Block b : content.blocksRegistry.values()) {
-            if (b != null) {
-                TemperatureMap.headlessBlockById.put(b.id, b);
-            }
+            TemperatureMap.headlessBlockById.put(b.id, b);
         }
 
         computeSurfaces(w);
         TemperatureMap.init();
 
         for (int y = 0; y < w.sizeY; y++) {
-            int row = y * w.sizeX;
             for (int x = 0; x < w.sizeX; x++) {
                 TemperatureMap.refreshPropsCell(x, y, w.getBlock(x, y));
             }
@@ -301,6 +288,11 @@ public final class TemperatureMapDebug {
         double amp1 = Math.min(55.0, sizeY * 0.055);
         double amp2 = Math.min(25.0, sizeY * 0.025);
         double amp3 = Math.min(10.0, sizeY * 0.01);
+
+        short[] tops = new short[sizeX];
+        Block[] surfaces = new Block[sizeX];
+        Block[] fillers = new Block[sizeX];
+        int worldMaxTop = 0;
         for (int x = 0; x < sizeX; x++) {
             double t = 2.0 * Math.PI * x / sizeX;
             double height = base
@@ -308,17 +300,25 @@ public final class TemperatureMapDebug {
                     + amp2 * Math.sin(3.0 * t + 1.7)
                     + amp3 * Math.sin(7.0 * t + 0.4);
             int top = (int) Math.clamp(Math.round(height), minTop, maxTop);
+            tops[x] = (short) top;
+            worldMaxTop = Math.max(worldMaxTop, top);
 
             float biomeTemp = biomeTempAt(x, sizeX);
-            Block surface = biomeTemp < -5f ? snow : biomeTemp > 35f ? sand : grass;
-            Block filler = biomeTemp > 35f ? sand : biomeTemp < -5f ? snow : dirt;
+            surfaces[x] = biomeTemp < -5f ? snow : biomeTemp > 35f ? sand : grass;
+            fillers[x] = biomeTemp > 35f ? sand : biomeTemp < -5f ? snow : dirt;
+        }
 
-            for (int y = 0; y < top; y++) {
+        for (int y = 0; y < worldMaxTop; y++) {
+            for (int x = 0; x < sizeX; x++) {
+                int top = tops[x];
+                if (y >= top) {
+                    continue;
+                }
                 Block block;
                 if (y == top - 1) {
-                    block = surface;
+                    block = surfaces[x];
                 } else if (y >= top - 7) {
-                    block = filler;
+                    block = fillers[x];
                 } else {
                     block = stone;
                 }
@@ -339,17 +339,22 @@ public final class TemperatureMapDebug {
         int yLowerBound = sizeY / 2;
         double c = 5.0 / yLowerBound;
 
+        float[] biomeTemps = new float[sizeX];
+        short[] biomeBottoms = new short[sizeX];
+        short[] biomeTops = new short[sizeX];
         for (int x = 0; x < sizeX; x++) {
             int surfaceY = w.surfaces[x];
-            float biomeTemp = biomeTempAt(x, sizeX);
-            int biomeBottom = Math.max(0, surfaceY - 5);
-            int biomeTop = Math.min(sizeY - 1, surfaceY + 10);
+            biomeTemps[x] = biomeTempAt(x, sizeX);
+            biomeBottoms[x] = (short) Math.max(0, surfaceY - 5);
+            biomeTops[x] = (short) Math.min(sizeY - 1, surfaceY + 10);
+        }
 
-            for (int y = 0; y < sizeY; y++) {
+        for (int y = 0; y < sizeY; y++) {
+            for (int x = 0; x < sizeX; x++) {
                 boolean solid = w.getBlock(x, y).type == Block.Type.SOLID;
                 float temp;
-                if (y >= biomeBottom && y <= biomeTop) {
-                    temp = biomeTemp;
+                if (y >= biomeBottoms[x] && y <= biomeTops[x]) {
+                    temp = biomeTemps[x];
                 } else if (solid) {
                     if (y <= yLowerBound) {
                         temp = (float) (1000.0 * Math.exp(-c * y) + 12.0);

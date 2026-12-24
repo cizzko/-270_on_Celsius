@@ -5,6 +5,7 @@ layout(std430, binding = 0) readonly buffer TIn { float tIn[]; };
 layout(std430, binding = 1) buffer HazePack { uint hazePack[]; };
 
 uniform int u_worldWidth, u_worldHeight;
+uniform int u_regionPairX, u_regionPairs, u_regionY, u_regionHeight;
 uniform float u_deltaHold, u_prevOffset, u_prevScale;
 uniform int u_ageMax, u_tickPhase;
 
@@ -34,13 +35,18 @@ uint updateCell(uint word, float t) {
 }
 
 void main() {
-    int pairX = int(gl_GlobalInvocationID.x);
-    int y = int(gl_GlobalInvocationID.y);
-    if (y >= u_worldHeight) {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (lx >= u_regionPairs || ly >= u_regionHeight) {
         return;
     }
     int pairsX = (u_worldWidth + 1) / 2;
-    if (pairX >= pairsX) {
+    int pairX = (u_regionPairX + lx) % pairsX;
+    if (pairX < 0) {
+        pairX += pairsX;
+    }
+    int y = u_regionY + ly;
+    if (y < 0 || y >= u_worldHeight) {
         return;
     }
     int x0 = pairX * 2;

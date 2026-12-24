@@ -17,6 +17,9 @@ import java.util.random.RandomGenerator;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntComparator;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.ints.IntSet;
+import it.unimi.dsi.fastutil.shorts.ShortArrays;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import core.Time;
 import core.World.Creatures.Physics;
@@ -28,7 +31,6 @@ import core.content.ItemStack;
 import core.content.blocks.Block;
 import core.content.creatures.ItemEntity;
 import core.content.creatures.PlayerEntity;
-import core.content.entity.comp.InventoryComponent;
 import core.content.items.Item;
 import core.content.items.ItemBlock;
 import core.g2d.Atlas;
@@ -82,7 +84,6 @@ public class Inventory {
     private static final ArrayList<ItemStack> allItems = new ArrayList<>();
     private static final ArrayList<Point2i> allSlots = new ArrayList<>();
     private static final ArrayList<ActiveEntity> activeEntities = new ArrayList<>();
-    private static final ArrayList<Point2i> candidates = new ArrayList<>();
     private static final ArrayList<Integer> display = new ArrayList<>();
     private static final ArrayList<Point2i> targets = new ArrayList<>();
 
@@ -92,12 +93,31 @@ public class Inventory {
     private static int lastScroll = 0;
     private static long lastSig = 0;
     private static long lastStackSig = 0;
+    private static boolean dynamicLightActive;
 
     private static final int[][] DIRS = {{0, 1}, {0, -1}, {1, 0}, {-1, 0}};
 
     private static final int SEARCH_DIAMETER = SEARCH_RADIUS * 2 + 1;
-    private static final int[] bfsQueue = new int[SEARCH_DIAMETER * SEARCH_DIAMETER];
+    private static final short[] bfsQueue = new short[SEARCH_DIAMETER * SEARCH_DIAMETER];
     private static final long[] bfsVisited = FixedBitset.createBitSet(SEARCH_DIAMETER * SEARCH_DIAMETER);
+
+    // Кандидаты хранятся упакованными относительно (candidateOriginX, candidateOriginY):
+    // (lx << 6) | ly. SEARCH_DIAMETER = 41, поэтому 6 бит на ось достаточно.
+    private static final short[] candidates = new short[SEARCH_DIAMETER * SEARCH_DIAMETER];
+    private static int candidateCount;
+    private static int candidateOriginX, candidateOriginY;
+
+    private static int candidateX(short key) {
+        return candidateOriginX + (key >> 6);
+    }
+
+    private static int candidateY(short key) {
+        return candidateOriginY + (key & 0x3F);
+    }
+
+    private static short candidateKey(int x, int y) {
+        return (short) (((x - candidateOriginX) << 6) | (y - candidateOriginY));
+    }
 
     private static final float DRAG_START_DISTANCE = 10f;
     private static int dragIdx = -1;
@@ -125,6 +145,7 @@ public class Inventory {
         }
 
         if (!inventoryOpen) {
+            clearDynamicLightIfNeeded();
             return;
         }
 
@@ -154,6 +175,32 @@ public class Inventory {
         if (input.justClicked(GLFW_MOUSE_BUTTON_RIGHT) && !WorkbenchLogic.isMouseOverMenu()) {
             togglePin();
         }
+
+        syncDynamicLightState();
+    }
+
+    private static void syncDynamicLightState() {
+        boolean active = hasDynamicLinkLight();
+        if (active || dynamicLightActive) {
+            ShadowMap.setDirty(true);
+        }
+        dynamicLightActive = active;
+    }
+
+    private static boolean hasDynamicLinkLight() {
+        for (ActiveEntity a : activeEntities) {
+            if (!a.leaving) {
+                return true;
+            }
+        }
+        return WorkbenchLogic.isOpen();
+    }
+
+    private static void clearDynamicLightIfNeeded() {
+        if (dynamicLightActive) {
+            dynamicLightActive = false;
+            ShadowMap.setDirty(true);
+        }
     }
 
     private static void open() {
@@ -166,13 +213,16 @@ public class Inventory {
         }
         calcCandidates();
         rebuildVisible();
+        syncDynamicLightState();
     }
 
     private static void close() {
+        dynamicLightActive = false;
+        ShadowMap.setDirty(true);
         clearActive();
         allItems.clear();
         allSlots.clear();
-        candidates.clear();
+        candidateCount = 0;
         display.clear();
         targets.clear();
         lastSig = 0;
@@ -208,6 +258,7 @@ public class Inventory {
 
     public static void pause() {
         frozen = true;
+        ShadowMap.setDirty(true);
     }
 
     public static void resume() {
@@ -402,7 +453,7 @@ public class Inventory {
         display.clear();
         targets.clear();
         int totalItems = allItems.size();
-        if (totalItems == 0 || candidates.isEmpty()) {
+        if (totalItems == 0 || candidateCount == 0) {
             return;
         }
 
@@ -411,7 +462,7 @@ public class Inventory {
         lastSig = currentSignature;
 
         candidateByItem.clear();
-        Set<Integer> usedCandidates = new HashSet<>();
+        IntSet usedCandidates = new IntOpenHashSet();
 
         Map<String, Integer> itemIdxByKey = new LinkedHashMap<>();
         for (int i = 0; i < allItems.size(); i++) {
@@ -421,7 +472,7 @@ public class Inventory {
         }
 
         for (Map.Entry<String, Integer> e : pinned.entrySet()) {
-            if (usedCandidates.size() >= candidates.size()) {
+            if (usedCandidates.size() >= candidateCount) {
                 break;
             }
             Integer itemIdx = itemIdxByKey.get(e.getKey());
@@ -429,17 +480,17 @@ public class Inventory {
                 continue;
             }
             int anchor = e.getValue();
-            if (WorkbenchLogic.isOpen() && anchor >= candidates.size()) {
+            if (WorkbenchLogic.isOpen() && anchor >= candidateCount) {
                 anchor = firstFreeCandidate(usedCandidates);
-            } else if (anchor < 0 || anchor >= candidates.size() || usedCandidates.contains(anchor)) {
+            } else if (anchor < 0 || anchor >= candidateCount || usedCandidates.contains(anchor)) {
                 anchor = nearestFree(anchor, usedCandidates);
             }
             candidateByItem.put((int)itemIdx, anchor);
             usedCandidates.add(anchor);
         }
 
-        ArrayList<Integer> freeCandidates = new ArrayList<>();
-        for (int c = 0; c < candidates.size(); c++) {
+        IntArrayList freeCandidates = new IntArrayList();
+        for (int c = 0; c < candidateCount; c++) {
             if (!usedCandidates.contains(c)) {
                 freeCandidates.add(c);
             }
@@ -469,14 +520,14 @@ public class Inventory {
                             chosen = nearestFreeTo(player.blockX() + rel.x, player.blockY() + rel.y, freeCandidates);
                         }
                     } else {
-                        chosen = freeCandidates.getFirst();
+                        chosen = freeCandidates.getInt(0);
                     }
                 } else {
-                    chosen = freeCandidates.getFirst();
+                    chosen = freeCandidates.getInt(0);
                 }
                 candidateByItem.put(itemIdx, chosen);
                 usedCandidates.add(chosen);
-                freeCandidates.remove((Integer) chosen);
+                freeCandidates.rem(chosen);
             }
         }
 
@@ -484,7 +535,8 @@ public class Inventory {
         sorted.sort(IntComparator.comparing(candidateByItem::get));
         for (int itemIdx : sorted) {
             display.add(itemIdx);
-            targets.add(candidates.get(candidateByItem.get(itemIdx)));
+            short targetKey = candidates[candidateByItem.get(itemIdx)];
+            targets.add(new Point2i(candidateX(targetKey), candidateY(targetKey)));
         }
 
         relCell.clear();
@@ -497,7 +549,7 @@ public class Inventory {
         lastScroll = scrollOffset;
     }
 
-    private static void fillCompactCandidates(ArrayList<Integer> freeCandidates, Set<Integer> usedCandidates) {
+    private static void fillCompactCandidates(IntArrayList freeCandidates, IntSet usedCandidates) {
         if (freeCandidates.isEmpty()) {
             return;
         }
@@ -516,7 +568,7 @@ public class Inventory {
                     continue;
                 }
                 if (item.item().equals(relevantItem)) {
-                    int chosen = freeCandidates.removeFirst();
+                    int chosen = freeCandidates.removeInt(0);
                     candidateByItem.put(i, chosen);
                     usedCandidates.add(chosen);
                     usedKeys.add(relevantItem);
@@ -552,7 +604,7 @@ public class Inventory {
             if (freeCandidates.isEmpty()) {
                 return;
             }
-            int chosen = freeCandidates.removeFirst();
+            int chosen = freeCandidates.removeInt(0);
             candidateByItem.put(idx, chosen);
             usedCandidates.add(chosen);
         }
@@ -560,14 +612,14 @@ public class Inventory {
             if (freeCandidates.isEmpty()) {
                 return;
             }
-            int chosen = freeCandidates.removeFirst();
+            int chosen = freeCandidates.removeInt(0);
             candidateByItem.put(idx, chosen);
             usedCandidates.add(chosen);
         }
     }
 
-    private static int firstFreeCandidate(Set<Integer> used) {
-        for (int i = 0; i < candidates.size(); i++) {
+    private static int firstFreeCandidate(IntSet used) {
+        for (int i = 0; i < candidateCount; i++) {
             if (!used.contains(i)) {
                 return i;
             }
@@ -604,22 +656,22 @@ public class Inventory {
         return sig;
     }
 
-    private static int nearestFree(int anchor, Set<Integer> used) {
-        if (candidates.isEmpty()) {
+    private static int nearestFree(int anchor, IntSet used) {
+        if (candidateCount == 0) {
             return 0;
         }
         if (anchor < 0) {
             anchor = 0;
         }
-        for (int radius = 0; radius < candidates.size(); radius++) {
+        for (int radius = 0; radius < candidateCount; radius++) {
             for (int sign = 1; sign >= -1; sign -= 2) {
                 int idx = anchor + sign * radius;
-                if (idx >= 0 && idx < candidates.size() && !used.contains(idx)) {
+                if (idx >= 0 && idx < candidateCount && !used.contains(idx)) {
                     return idx;
                 }
             }
         }
-        for (int i = 0; i < candidates.size(); i++) {
+        for (int i = 0; i < candidateCount; i++) {
             if (!used.contains(i)) {
                 return i;
             }
@@ -628,9 +680,9 @@ public class Inventory {
     }
 
     private static int cellIndex(int x, int y) {
-        for (int i = 0; i < candidates.size(); i++) {
-            Point2i c = candidates.get(i);
-            if (c.x == x && c.y == y) {
+        for (int i = 0; i < candidateCount; i++) {
+            short c = candidates[i];
+            if (candidateX(c) == x && candidateY(c) == y) {
                 return i;
             }
         }
@@ -658,12 +710,15 @@ public class Inventory {
         return false;
     }
 
-    private static int nearestFreeTo(int x, int y, ArrayList<Integer> free) {
-        int best = free.getFirst();
+    private static int nearestFreeTo(int x, int y, IntArrayList free) {
+        int best = free.getInt(0);
         long bestDist = Long.MAX_VALUE;
-        for (int idx : free) {
-            Point2i c = candidates.get(idx);
-            long d = (long) (c.x - x) * (c.x - x) + (long) (c.y - y) * (c.y - y);
+        for (int i = 0; i < free.size(); i++) {
+            int idx = free.getInt(i);
+            short c = candidates[idx];
+            int cx = candidateX(c);
+            int cy = candidateY(c);
+            long d = (long) (cx - x) * (cx - x) + (long) (cy - y) * (cy - y);
             if (d < bestDist) {
                 bestDist = d;
                 best = idx;
@@ -920,7 +975,7 @@ public class Inventory {
     }
 
     private static void calcCandidates() {
-        candidates.clear();
+        candidateCount = 0;
         if (player == null || world == null) {
             return;
         }
@@ -931,6 +986,8 @@ public class Inventory {
 
         int originX = centerX - SEARCH_RADIUS;
         int originY = playerBY - SEARCH_RADIUS;
+        candidateOriginX = originX;
+        candidateOriginY = originY;
         int lxMin = Math.max(0, -originX);
         int lxMax = Math.min(SEARCH_DIAMETER - 1, world.sizeX - 1 - originX);
         int lyMin = Math.max(0, -originY);
@@ -939,7 +996,7 @@ public class Inventory {
         Arrays.fill(bfsVisited, 0L);
         int head = 0, tail = 0;
         int startKey = SEARCH_RADIUS * SEARCH_DIAMETER + SEARCH_RADIUS;
-        bfsQueue[tail++] = startKey;
+        bfsQueue[tail++] = (short) startKey;
         FixedBitset.setBit(bfsVisited, startKey);
 
         while (head < tail) {
@@ -958,7 +1015,7 @@ public class Inventory {
                     continue;
                 }
                 FixedBitset.setBit(bfsVisited, nkey);
-                bfsQueue[tail++] = nkey;
+                bfsQueue[tail++] = (short) nkey;
             }
         }
 
@@ -974,7 +1031,7 @@ public class Inventory {
                     || !lineOfSight(fromBX, fromBY, x, y)) {
                 continue;
             }
-            candidates.add(new Point2i(x, y));
+            candidates[candidateCount++] = candidateKey(x, y);
         }
 
         if (compact) {
@@ -983,47 +1040,61 @@ public class Inventory {
             int railMinY = WorkbenchLogic.targetRailMinY();
             int railMaxY = railMinY + COMPACT_ROWS - 1;
 
-            candidates.removeIf(p -> p.x < railMinX || p.x > railMaxX
-                    || p.y < railMinY || p.y > railMaxY
-                    || WorkbenchLogic.overlapsDefaultMenu(p.x, p.y, ItemEntity.ITEM_DROPPED_SIZE));
+            int kept = 0;
+            for (int i = 0; i < candidateCount; i++) {
+                short key = candidates[i];
+                int cx = candidateX(key);
+                int cy = candidateY(key);
+                if (cx < railMinX || cx > railMaxX
+                        || cy < railMinY || cy > railMaxY
+                        || WorkbenchLogic.overlapsDefaultMenu(cx, cy, ItemEntity.ITEM_DROPPED_SIZE)) {
+                    continue;
+                }
+                candidates[kept++] = key;
+            }
+            candidateCount = kept;
 
-            candidates.sort((a, b) -> {
-                int dxA = a.x < railMinX ? railMinX - a.x : (a.x > railMaxX ? a.x - railMaxX : 0);
-                int dyA = a.y < railMinY ? (railMinY - a.y) * 2 : (a.y > railMaxY ? a.y - railMaxY : 0);
-                int dxB = b.x < railMinX ? railMinX - b.x : (b.x > railMaxX ? b.x - railMaxX : 0);
-                int dyB = b.y < railMinY ? (railMinY - b.y) * 2 : (b.y > railMaxY ? b.y - railMaxY : 0);
+            ShortArrays.quickSort(candidates, 0, candidateCount, (a, b) -> {
+                int ax = candidateX(a), ay = candidateY(a);
+                int bx = candidateX(b), by = candidateY(b);
+                int dxA = ax < railMinX ? railMinX - ax : (ax > railMaxX ? ax - railMaxX : 0);
+                int dyA = ay < railMinY ? (railMinY - ay) * 2 : (ay > railMaxY ? ay - railMaxY : 0);
+                int dxB = bx < railMinX ? railMinX - bx : (bx > railMaxX ? bx - railMaxX : 0);
+                int dyB = by < railMinY ? (railMinY - by) * 2 : (by > railMaxY ? by - railMaxY : 0);
 
                 int penaltyA = dxA + dyA;
                 int penaltyB = dxB + dyB;
                 if (penaltyA != penaltyB) {
                     return Integer.compare(penaltyA, penaltyB);
                 }
-                if (a.y != b.y) {
-                    return Integer.compare(a.y, b.y);
+                if (ay != by) {
+                    return Integer.compare(ay, by);
                 }
-                return Integer.compare(a.x, b.x);
+                return Integer.compare(ax, bx);
             });
-            if (candidates.size() > COMPACT_CAPACITY) {
-                candidates.subList(COMPACT_CAPACITY, candidates.size()).clear();
+            if (candidateCount > COMPACT_CAPACITY) {
+                candidateCount = COMPACT_CAPACITY;
             }
         } else {
             int targetWidth = VISIBLE_COLUMNS;
             int targetHeight = VISIBLE_ROWS;
             int startY = playerBY + START_Y_OFFSET;
 
-            candidates.sort((a, b) -> {
-                int penaltyA = Math.max(0, Math.abs(a.x - centerX) - targetWidth / 2) +
-                               Math.max(0, (a.y >= startY ? (a.y - startY) : (startY - a.y) * 2) - targetHeight);
-                int penaltyB = Math.max(0, Math.abs(b.x - centerX) - targetWidth / 2) +
-                               Math.max(0, (b.y >= startY ? (b.y - startY) : (startY - b.y) * 2) - targetHeight);
+            ShortArrays.quickSort(candidates, 0, candidateCount, (a, b) -> {
+                int ax = candidateX(a), ay = candidateY(a);
+                int bx = candidateX(b), by = candidateY(b);
+                int penaltyA = Math.max(0, Math.abs(ax - centerX) - targetWidth / 2) +
+                               Math.max(0, (ay >= startY ? (ay - startY) : (startY - ay) * 2) - targetHeight);
+                int penaltyB = Math.max(0, Math.abs(bx - centerX) - targetWidth / 2) +
+                               Math.max(0, (by >= startY ? (by - startY) : (startY - by) * 2) - targetHeight);
 
                 if (penaltyA != penaltyB) {
                     return Integer.compare(penaltyA, penaltyB);
                 }
-                if (a.y != b.y) {
-                    return Integer.compare(a.y, b.y);
+                if (ay != by) {
+                    return Integer.compare(ay, by);
                 }
-                return Integer.compare(a.x, b.x);
+                return Integer.compare(ax, bx);
             });
         }
     }
@@ -1038,28 +1109,30 @@ public class Inventory {
     }
 
     private static long candidatesSignature() {
-        if (candidates.isEmpty()) {
+        if (candidateCount == 0) {
             return 0;
         }
         int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
         int minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
-        for (Point2i p : candidates) {
-            if (p.x < minX) {
-                minX = p.x;
+        for (int i = 0; i < candidateCount; i++) {
+            int x = candidateX(candidates[i]);
+            int y = candidateY(candidates[i]);
+            if (x < minX) {
+                minX = x;
             }
-            if (p.x > maxX) {
-                maxX = p.x;
+            if (x > maxX) {
+                maxX = x;
             }
-            if (p.y < minY) {
-                minY = p.y;
+            if (y < minY) {
+                minY = y;
             }
-            if (p.y > maxY) {
-                maxY = p.y;
+            if (y > maxY) {
+                maxY = y;
             }
         }
         int width = maxX - minX + 1;
         int height = maxY - minY + 1;
-        return ((long) width << 32) | ((long) height << 16) | (candidates.size() & 0xFFFF);
+        return ((long) width << 32) | ((long) height << 16) | (candidateCount & 0xFFFF);
     }
 
     private static int entityAtMouse() {

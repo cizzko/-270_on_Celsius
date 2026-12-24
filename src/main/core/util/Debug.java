@@ -28,10 +28,13 @@ import org.jetbrains.annotations.Nullable;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.Locale;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadLocalRandom;
@@ -325,9 +328,12 @@ public class Debug {
         // Строгий порядок F3 -> D: D это ещё и клавиша движения, при ходьбе дамп
         // не должен переключаться от нажатия F3 с зажатой D.
         if (input.pressed(GLFW_KEY_F3) && input.justPressed(GLFW_KEY_D)) {
+            boolean wasEnabled = ScopeProfiler.isEnabled();
             ScopeProfiler.toggle();
             if (ScopeProfiler.isEnabled()) {
                 GpuTimer.resetDropped();
+            } else if (wasEnabled) {
+                saveProfilerDump();
             }
         }
         if (ScopeProfiler.isEnabled() && hotkeyPressed(GLFW_KEY_F3, GLFW_KEY_R)) {
@@ -436,6 +442,26 @@ public class Debug {
     }
 
     static final int debugTextBackColor = Color.rgba8888(0, 0, 0, 255 / 2);
+    private static final DateTimeFormatter PROFILE_DUMP_DATE_FORMAT = DateTimeFormatter.ofPattern("dd_MM_yyyy");
+
+    static Path profilerDumpPath(Path workingDir, LocalDate date) {
+        return workingDir.resolve(TEMP_DIR).resolve("dumps")
+                .resolve("profile_" + date.format(PROFILE_DUMP_DATE_FORMAT) + ".txt");
+    }
+
+    static void saveProfilerDump() {
+        Path workingDir = (assets != null)
+                ? assets.workingDir()
+                : Path.of(System.getProperty("user.dir")).toAbsolutePath();
+        Path path = profilerDumpPath(workingDir, LocalDate.now());
+        try {
+            Files.createDirectories(path.getParent());
+            Files.writeString(path, ScopeProfiler.formatDump(GpuTimer.droppedSamples()), StandardCharsets.UTF_8);
+            log.info("Saved profiler dump to {}", path);
+        } catch (IOException e) {
+            log.error("Failed to save profiler dump to {}", path, e);
+        }
+    }
 
     public static void drawTextValues() {
         if (Debug.debugLevel <= 0) {

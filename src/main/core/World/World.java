@@ -2,6 +2,7 @@ package core.World;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.ForkJoinPool;
 
@@ -63,7 +64,7 @@ public final class World implements WorldPart {
     //самая высокая поверхность в каждой точке
     //поверхность!! не блок!!
     //поверхность это ячейка над блоком
-    public final int[] surfaces;
+    public final /* unsigned */ short[] surfaces;
 
     @JsonDeserialize(using = DataDeserializer.class)
     public final Int2ObjectOpenHashMap<TileData> data;
@@ -117,7 +118,7 @@ public final class World implements WorldPart {
         public int sizeX, sizeY;
         public /* unsigned */ short[] tiles;
         public /* unsigned */ byte[] hp;
-        public int[] surfaces;
+        public /* unsigned */ short[] surfaces;
         public Meta meta;
         public short[] heights;
 
@@ -152,7 +153,7 @@ public final class World implements WorldPart {
         this.sizeY = meta.sizeY;
         this.tiles = new short[sizeX * sizeY];
         this.hp = new byte[sizeX * sizeY];
-        this.surfaces = new int[sizeX];
+        this.surfaces = new short[sizeX];
         this.biomes = new Biomes[sizeX];
         this.data = new Int2ObjectOpenHashMap<>();
         this.entity = new Int2ObjectOpenHashMap<>();
@@ -187,7 +188,6 @@ public final class World implements WorldPart {
                         ent.x(), ent.y(), ent, e);
             }
         });
-        ShadowMap.updateIfDirty();
     }
 
     public Meta meta() { return meta; }
@@ -366,6 +366,97 @@ public final class World implements WorldPart {
         return content.isBlockType(tiles[pos2index(x, y)], type);
     }
 
+    /// Пересчитывает {@code surfaces[x]}: высоту клетки воздуха сразу над самым верхним
+    /// твёрдым блоком в колонке (0, если твёрдых блоков нет). Обходит мир построчно сверху вниз.
+    public void recomputeSurfaces() {
+        Arrays.fill(surfaces, (short) -1);
+        int unresolved = sizeX;
+        for (int y = sizeY - 1; y >= 0 && unresolved > 0; y--) {
+            int row = y * sizeX;
+            for (int x = 0; x < sizeX; x++) {
+                if (surfaces[x] < 0 && content.isBlockType(tiles[row + x], Block.Type.SOLID)) {
+                    surfaces[x] = (short) (y + 1);
+                    unresolved--;
+                }
+            }
+        }
+        for (int x = 0; x < sizeX; x++) {
+            if (surfaces[x] < 0) {
+                surfaces[x] = 0;
+            }
+        }
+    }
+
+    private void setSurfaceValue(int x, int value) {
+        short next = (short) value;
+        if (surfaces[x] == next) {
+            return;
+        }
+        surfaces[x] = next;
+        if (gameState == GameState.PLAYING) {
+            TemperatureMap.updateSurfaceColumn(x);
+        }
+    }
+
+    /// Инкрементально поднимает surfaces для колонок после установки SOLID-области.
+    private void onSolidAreaAdded(int x, int y, int width, int height) {
+        if (gameState != GameState.PLAYING) {
+            return;
+        }
+        int newSurface = y + height;
+        for (int col = x; col < x + width; col++) {
+            if (col < 0 || col >= sizeX) {
+                continue;
+            }
+            if (newSurface > surfaces[col]) {
+                setSurfaceValue(col, newSurface);
+            }
+        }
+    }
+
+    /// Инкрементально опускает surfaces, если верхний SOLID-блок удалённой области был поверхностью.
+    private void onSolidAreaRemoved(int x, int y, int width, int height) {
+        if (gameState != GameState.PLAYING) {
+            return;
+        }
+        int removedTop = y + height;
+        for (int col = x; col < x + width; col++) {
+            if (col < 0 || col >= sizeX || surfaces[col] != removedTop) {
+                continue;
+            }
+            int newSurface = 0;
+            for (int yy = y - 1; yy >= 0; yy--) {
+                if (content.isBlockType(tiles[yy * sizeX + col], Block.Type.SOLID)) {
+                    newSurface = yy + 1;
+                    break;
+                }
+            }
+            setSurfaceValue(col, newSurface);
+        }
+    }
+
+    /// Инкрементально опускает surfaces, если не-SOLID блок перезаписал верхние SOLID-клетки области.
+    private void onSolidAreaReplacedByNonSolid(int x, int y, int width, int height) {
+        if (gameState != GameState.PLAYING) {
+            return;
+        }
+        int areaBottom = y + 1;
+        int areaTop = y + height;
+        for (int col = x; col < x + width; col++) {
+            if (col < 0 || col >= sizeX || surfaces[col] < areaBottom || surfaces[col] > areaTop) {
+                continue;
+            }
+            int newSurface = 0;
+            for (int yy = y - 1; yy >= 0; yy--) {
+                if (content.isBlockType(tiles[yy * sizeX + col], Block.Type.SOLID)) {
+                    newSurface = yy + 1;
+                    break;
+                }
+            }
+            setSurfaceValue(col, newSurface);
+        }
+    }
+
     // region Приватные методы
 
     public int pos2index(int x, int y) { return x + sizeX * y; }
@@ -412,6 +503,15 @@ public final class World implements WorldPart {
             tiles[idx] = block.id;
             hp[idx] = (byte) block.maxHp;
         }
+        if (block.type == Block.Type.SOLID) {
+            if (block.isMultiblock()) {
+                onSolidAreaAdded(x, y, block.tileCountX, block.tileCountY);
+            } else {
+                onSolidAreaAdded(x, y, 1, 1);
+            }
+        } else if (block.isMultiblock()) {
+            onSolidAreaReplacedByNonSolid(x, y, block.tileCountX, block.tileCountY);
+        }
         if (gameState == GameState.PLAYING) {
             TemperatureMap.updateBlock(x, y, block);
         }
@@ -439,6 +539,9 @@ public final class World implements WorldPart {
             data.remove(idx);
             tiles[idx] = 0;
             hp[idx] = 0;
+            if (block.type == Block.Type.SOLID) {
+                onSolidAreaRemoved(x, y, 1, 1);
+            }
             ShadowMap.setDirty(x, y, 1, 1);
         }
     }
@@ -465,6 +568,9 @@ public final class World implements WorldPart {
                     TemperatureMap.updateBlock(x + blockX, y + blockY, Block.AIR);
                 }
             }
+        }
+        if (rootBlock.type == Block.Type.SOLID) {
+            onSolidAreaRemoved(x, y, rootBlock.tileCountX, rootBlock.tileCountY);
         }
         ShadowMap.setDirty(x, y, rootBlock.tileCountX, rootBlock.tileCountY);
     }

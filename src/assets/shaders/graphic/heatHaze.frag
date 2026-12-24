@@ -1,9 +1,5 @@
 uniform sampler2D u_scene;
-uniform sampler2D u_tempRate;
 uniform vec2  u_camera_size;
-uniform vec2  u_mask_origin;
-uniform vec2  u_mask_cells;
-uniform vec2  u_region_cells;
 uniform float u_time;
 uniform float u_visCut;
 uniform float u_zoom;

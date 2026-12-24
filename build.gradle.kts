@@ -252,9 +252,9 @@ tasks.run {
     }
 
 //    для профайлинга
-//    jvmArguments.add("-XX:+UnlockDiagnosticVMOptions");
-//    jvmArguments.add("-XX:+DebugNonSafepoints")
-//    jvmArguments.add("-XX:+PreserveFramePointer")
+    jvmArguments.add("-XX:+UnlockDiagnosticVMOptions");
+    jvmArguments.add("-XX:+DebugNonSafepoints")
+    jvmArguments.add("-XX:+PreserveFramePointer")
 //    jvmArguments.add("-XX:+ShowHiddenFrames")
 //    jvmArguments.add("-XX:TieredStopAtLevel=4")
 //    jvmArguments.add("-Xcomp")

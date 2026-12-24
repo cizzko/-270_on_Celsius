@@ -6,15 +6,24 @@ layout(std430, binding = 1) buffer Haze { uint haze[]; };
 layout(std430, binding = 2) buffer HazeHold { uint hold[]; };
 
 uniform int u_worldWidth, u_worldHeight;
+uniform int u_regionX, u_regionY, u_regionWidth, u_regionHeight;
 uniform float u_alpha, u_clampVar, u_holdSigma;
 uniform int u_holdTicks;
 
 void main() {
-    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= u_worldWidth || y >= u_worldHeight) {
+    int lx = int(gl_GlobalInvocationID.x), ly = int(gl_GlobalInvocationID.y);
+    if (lx >= u_regionWidth || ly >= u_regionHeight) {
         return;
     }
-    int idx = int(y) * u_worldWidth + int(x);
+    int x = (u_regionX + lx) % u_worldWidth;
+    if (x < 0) {
+        x += u_worldWidth;
+    }
+    int y = u_regionY + ly;
+    if (y < 0 || y >= u_worldHeight) {
+        return;
+    }
+    int idx = y * u_worldWidth + x;
     float t = tIn[idx];
     uint hazeBits = haze[idx];
     if (hazeBits == 0u) {

@@ -318,8 +318,8 @@ public final class SuctionEffect extends InstancedParticleEffect<SuctionParticle
     private void collectCandidates(World world, int minX, int maxX, int minY, int maxY) {
         candidates.clear();
 
-        for (int x = minX; x <= maxX; x++) {
-            for (int y = minY; y <= maxY; y++) {
+        for (int y = minY; y <= maxY; y++) {
+            for (int x = minX; x <= maxX; x++) {
                 Block block = world.getBlock(x, y);
                 if (block == null || block == Block.AIR || block.type == Block.Type.GAS) {
                     continue;

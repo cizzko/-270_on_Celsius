@@ -73,6 +73,11 @@ public class WorldGenerator {
                         copy();
                     })
                     .thenRun(() -> {
+                        log("generating height map " + (System.currentTimeMillis() - startTime) + "ms");
+                        ShadowMap.updateHeights();
+                        world.recomputeSurfaces();
+                    })
+                    .thenRun(() -> {
                         log("generating temperature map " + (System.currentTimeMillis() - startTime) + "ms");
                         TemperatureMap.generate();
                     })
@@ -92,6 +97,11 @@ public class WorldGenerator {
                     });
         } else {
             CompletableFuture.runAsync(() -> generateFlatWorld(world))
+                    .thenRun(() -> {
+                        log("generating height map " + (System.currentTimeMillis() - startTime) + "ms");
+                        ShadowMap.updateHeights();
+                        world.recomputeSurfaces();
+                    })
                     .thenRun(() -> {
                         log("generating temperature map " + (System.currentTimeMillis() - startTime) + "ms");
                         TemperatureMap.generate();
@@ -121,8 +131,8 @@ public class WorldGenerator {
         int height = world.sizeY;
         int width = world.sizeX;
 
-        for (int x = 0; x < COPY_SIZE; x++) {
-            for (int y = 0; y < height; y++) {
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < COPY_SIZE; x++) {
                 var obj = world.getBlock(x, y);
                 if (obj != null) {
                     world.copyFromTo(x, y, width - COPY_SIZE + x, y, obj, false);
@@ -146,11 +156,14 @@ public class WorldGenerator {
 
                 for (int x = startChunkX; x < endChunkX; x++) {
                     world.setBiomes(x, defaultBiome);
+                }
 
-                    int endY = world.sizeY / 2;
-                    for (int y = 0; y < endY; y++) {
-                        int blockId = availableBlocks[Math.min(maxBlockIdx, endY - y - 1)];
-                        world.set(x, y, content.blocksRegistry.typeById(blockId), false);
+                int endY = world.sizeY / 2;
+                for (int y = 0; y < endY; y++) {
+                    int blockId = availableBlocks[Math.min(maxBlockIdx, endY - y - 1)];
+                    var block = content.blocksRegistry.typeById(blockId);
+                    for (int x = startChunkX; x < endChunkX; x++) {
+                        world.set(x, y, block, false);
                     }
                 }
             });
@@ -588,9 +601,12 @@ public class WorldGenerator {
         for (int i = 0; i < Math.random() * ((world.sizeX + world.sizeY) / 100f); i++) {
             boolean[][] noise = PerlinNoiseGenerator.createBoolNoise((int) (Math.random() * 30), (int) (Math.random() * 30), 1.3f);
             Point2i randPos = randAtGround();
+            if (noise.length == 0 || noise[0].length == 0) {
+                continue;
+            }
 
-            for (int x = 0; x < noise.length; x++) {
-                for (int y = 0; y < noise[0].length; y++) {
+            for (int y = 0; y < noise[0].length; y++) {
+                for (int x = 0; x < noise.length; x++) {
                     if (noise[x][y] && world.getBlock(x + randPos.x, y + randPos.y).type == Type.SOLID) {
                         world.set(x + randPos.x, y + randPos.y, obj, false);
                     }

@@ -12,6 +12,7 @@ import core.g2d.Shaders;
 import core.g2d.StackfulRender;
 import core.gen.Uniforms;
 import core.graphic.GuiDrawing;
+import core.graphic.ShadowMap;
 import core.graphic.WorldDrawing;
 import core.graphic.effects.AirEffects;
 import core.util.Commandline;
@@ -127,6 +128,9 @@ public final class PlayGameScene extends GameScene {
 
     @Override
     protected void draw() {
+        // Единая точка синхронизации ShadowMap перед любым чтением:
+        // покрывает обычный кадр, паузу, автосейв и resize окна.
+        ShadowMap.updateIfDirty();
 
         StackfulRender.z(LAYER_BACKGROUND);
         sun.draw();

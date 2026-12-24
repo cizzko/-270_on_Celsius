@@ -217,5 +217,6 @@ public final class WorkbenchLogic {
                 Inventory.onWorkbenchChanged();
             }
         }
+        ShadowMap.setDirty(true);
     }
 }

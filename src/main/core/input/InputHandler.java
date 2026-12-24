@@ -1,6 +1,5 @@
 package core.input;
 
-import core.Global;
 import core.Window;
 import core.math.MathUtil;
 import core.math.Point2i;
@@ -24,7 +23,6 @@ import static org.lwjgl.glfw.GLFW.*;
 import static org.lwjgl.opengl.GL46.*;
 
 public final class InputHandler {
-    private static final Logger log = LogManager.getLogger();
 
     static final int PRESSED_ARRAY_SIZE = GLFW_KEY_LAST + 1;
     static final int CLICKED_ARRAY_SIZE = GLFW_MOUSE_BUTTON_LAST + 1;
@@ -265,7 +263,7 @@ public final class InputHandler {
         if (idx >= 0 && idx < bits.length) {
             bits[idx] |= 1L << i;
         } else {
-            log.error("Unexpected button: {}", i, new Exception());
+            throw new IllegalArgumentException("Unexpected button: " + i);
         }
     }
 
@@ -274,7 +272,7 @@ public final class InputHandler {
         if (idx >= 0 && idx < bits.length) {
             bits[idx] &= ~(1L << i);
         } else {
-            log.error("Unexpected button: {}", i, new Exception());
+            throw new IllegalArgumentException("Unexpected button: " + i);
         }
     }
 
@@ -283,8 +281,7 @@ public final class InputHandler {
         if (idx >= 0 && idx < bits.length) {
             return (bits[idx] & (1L << i)) != 0;
         }
-        log.error("Unexpected button: {}", i, new Exception());
-        return false;
+        throw new IllegalArgumentException("Unexpected button: " + i);
     }
 
     public void setClipboardText(@Nullable CharSequence text) {

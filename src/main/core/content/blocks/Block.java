@@ -23,8 +23,9 @@ public class Block implements ContentType, Loadable {
     public byte tileCountX, tileCountY;
 
     public short maxHp;
-    public byte resistance;
-    public float density, thermalCapacity, thermalConductivity, emissivity, albedo;
+    public byte resistance; // [0,100]
+    public float density;
+    public short thermalCapacity, thermalConductivity, emissivity, albedo;
     public float glowCoeff;
     public byte lightTransmission, lightDiffusion, lightEmission;
     public Atlas.Region texture;

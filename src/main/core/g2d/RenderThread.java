@@ -323,11 +323,6 @@ public final class RenderThread extends Thread implements EventLoopExecutor {
             if (buffer.tryConsume()) {
                 var next = buffer.peek();
                 glClear(GL_COLOR_BUFFER_BIT);
-                try {
-                    AirEffects.updateGpu();
-                } catch (Exception e) {
-                    Application.log.error("AirEffects updateGpu failed", e);
-                }
 
                 boolean hazeFbo = AirEffects.bind();
                 if (hazeFbo) {

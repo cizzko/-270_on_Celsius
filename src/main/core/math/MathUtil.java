@@ -110,11 +110,11 @@ public final class MathUtil {
 
     // a + (b - a)*t
     public static float lerp(float a, float b, float t) {
-        return Math.fma(b - a, t, a);
+        return MathUtil.fma(b - a, t, a);
     }
 
     public static double lerp(double a, double b, double t) {
-        return Math.fma(b - a, t, a);
+        return MathUtil.fma(b - a, t, a);
     }
 
     public static byte toByteExact(int value) {
