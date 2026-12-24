@@ -1827,6 +1827,24 @@ public final class TherMapGpu implements Disposable {
         return region;
     }
 
+    int lastSorIterations() {
+        return activeRegionIterations;
+    }
+
+    float lastSorOmegaFirst() {
+        return FIRST_SOR_OMEGA;
+    }
+
+    float lastSorOmegaRest() {
+        return SOR_OMEGA;
+    }
+
+    boolean lastSorCovers(int x, int y) {
+        int[] region = regionScratch;
+        return x >= region[0] && x < region[0] + region[2]
+                && y >= region[1] && y < region[1] + region[3];
+    }
+
     private void runGpuPressureAndAdvection(int[] region, int iterations) {
         PressureConsts pc = PressureConsts.current();
         long prof = ScopeProfiler.begin();

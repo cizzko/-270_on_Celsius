@@ -325,11 +325,207 @@ public final class TemperatureMapDebug {
         return FixedBitset.isSet(TemperatureMap.boundaryMask, idx) ? selfP : density[idx];
     }
 
+    static final int SOLVER_GAUSS_RADIUS = 7;
+
+    record GaussSolve(float value, float residual) {
+        static final GaussSolve INVALID = new GaussSolve(Float.NaN, Float.NaN);
+    }
+
+    static float solverGaussValue(World w, float[] density, float[] divergence, int x, int y) {
+        return solverGaussSolve(w, density, divergence, x, y).value();
+    }
+
+    static GaussSolve solverGaussSolve(World w, float[] density, float[] divergence, int x, int y) {
+        int width = w.sizeX;
+        int height = w.sizeY;
+        int cx = TemperatureMap.wrapX(x);
+        int cy = y;
+        if (cy < 1 || cy > height - 2 || isSolverBoundaryCell(x, y)) {
+            return GaussSolve.INVALID;
+        }
+        int radius = Math.min(SOLVER_GAUSS_RADIUS, Math.min(width, height) / 2 - 1);
+        if (radius < 1) {
+            return GaussSolve.INVALID;
+        }
+        int side = radius * 2 + 1;
+        int[] ids = new int[side * side];
+        Arrays.fill(ids, -1);
+        int unknowns = 0;
+        for (int oy = -radius; oy <= radius; oy++) {
+            int wy = cy + oy;
+            if (wy < 1 || wy > height - 2) {
+                continue;
+            }
+            for (int ox = -radius; ox <= radius; ox++) {
+                int wx = TemperatureMap.wrapX(cx + ox);
+                int idx = wy * width + wx;
+                if (FixedBitset.isSet(TemperatureMap.boundaryMask, idx)) {
+                    continue;
+                }
+                ids[(oy + radius) * side + (ox + radius)] = unknowns++;
+            }
+        }
+        int centerId = ids[radius * side + radius];
+        if (centerId < 0) {
+            return GaussSolve.INVALID;
+        }
+
+        double[][] a = new double[unknowns][unknowns + 1];
+        int[] dxs = {-1, 1, 0, 0};
+        int[] dys = {0, 0, -1, 1};
+        for (int oy = -radius; oy <= radius; oy++) {
+            int wy = cy + oy;
+            if (wy < 1 || wy > height - 2) {
+                continue;
+            }
+            for (int ox = -radius; ox <= radius; ox++) {
+                int row = ids[(oy + radius) * side + (ox + radius)];
+                if (row < 0) {
+                    continue;
+                }
+                int wx = TemperatureMap.wrapX(cx + ox);
+                int idx = wy * width + wx;
+                double diag = 4.0;
+                double rhs = divergence[idx];
+                for (int dir = 0; dir < 4; dir++) {
+                    int nx = TemperatureMap.wrapX(wx + dxs[dir]);
+                    int ny = wy + dys[dir];
+                    if (ny >= height) {
+                        continue;
+                    }
+                    ny = Math.max(0, ny);
+                    int nidx = ny * width + nx;
+                    if (FixedBitset.isSet(TemperatureMap.boundaryMask, nidx)) {
+                        diag -= 1.0;
+                        continue;
+                    }
+                    int nox = ox + dxs[dir];
+                    int noy = oy + dys[dir];
+                    int col = -1;
+                    if (nox >= -radius && nox <= radius && noy >= -radius && noy <= radius) {
+                        col = ids[(noy + radius) * side + (nox + radius)];
+                    }
+                    if (col >= 0) {
+                        a[row][col] -= 1.0;
+                    } else {
+                        rhs += density[nidx];
+                    }
+                }
+                a[row][row] += diag;
+                a[row][unknowns] = rhs;
+            }
+        }
+
+        for (int col = 0; col < unknowns; col++) {
+            int pivot = col;
+            double best = Math.abs(a[col][col]);
+            for (int row = col + 1; row < unknowns; row++) {
+                double value = Math.abs(a[row][col]);
+                if (value > best) {
+                    best = value;
+                    pivot = row;
+                }
+            }
+            if (best < 1e-12) {
+                return GaussSolve.INVALID;
+            }
+            if (pivot != col) {
+                double[] tmp = a[pivot];
+                a[pivot] = a[col];
+                a[col] = tmp;
+            }
+            double pivotValue = a[col][col];
+            for (int row = col + 1; row < unknowns; row++) {
+                double factor = a[row][col] / pivotValue;
+                if (factor == 0.0) {
+                    continue;
+                }
+                a[row][col] = 0.0;
+                for (int k = col + 1; k <= unknowns; k++) {
+                    a[row][k] -= factor * a[col][k];
+                }
+            }
+        }
+
+        double[] solution = new double[unknowns];
+        for (int row = unknowns - 1; row >= 0; row--) {
+            double sum = a[row][unknowns];
+            for (int k = row + 1; k < unknowns; k++) {
+                sum -= a[row][k] * solution[k];
+            }
+            solution[row] = sum / a[row][row];
+        }
+        float result = (float) solution[centerId];
+        if (!Float.isFinite(result)) {
+            return GaussSolve.INVALID;
+        }
+        double centerP = solution[centerId];
+        double neighborSum = 0.0;
+        for (int dir = 0; dir < 4; dir++) {
+            int nx = TemperatureMap.wrapX(cx + dxs[dir]);
+            int ny = cy + dys[dir];
+            if (ny >= height) {
+                continue;
+            }
+            ny = Math.max(0, ny);
+            int nidx = ny * width + nx;
+            if (FixedBitset.isSet(TemperatureMap.boundaryMask, nidx)) {
+                neighborSum += centerP;
+                continue;
+            }
+            int col = ids[(radius + dys[dir]) * side + (radius + dxs[dir])];
+            if (col >= 0) {
+                neighborSum += solution[col];
+            } else {
+                neighborSum += density[nidx];
+            }
+        }
+        double residual = Math.abs(4.0 * centerP - neighborSum - divergence[cy * width + cx]);
+        return new GaussSolve(result, (float) residual);
+    }
+
+    static float solverGaussDelta(World w, float[] density, float[] divergence, int x, int y) {
+        float gauss = solverGaussValue(w, density, divergence, x, y);
+        if (!Float.isFinite(gauss)) {
+            return Float.NaN;
+        }
+        return Math.abs(density[TemperatureMap.pos2index(x, y)] - gauss);
+    }
+
     static boolean isSolverBoundaryCell(int x, int y) {
         return FixedBitset.isSet(TemperatureMap.boundaryMask, TemperatureMap.pos2index(x, y));
     }
 
     /// Тренд истории |R|: "v" — ошибка убывает (сходится), "^" — растёт, "-" — стабильна/мало данных.
+    static final float SOLVER_GREEN_NOISE = TemperatureMap.SLEEP_PRESSURE_THRESHOLD;
+    static final float SOLVER_GREEN_REL_MARGIN = 1.10f;
+
+    static boolean solverErrorIsRed(float residual, float error) {
+        if (error <= residual) {
+            return false;
+        }
+        return error > Math.max(SOLVER_GREEN_NOISE, residual * SOLVER_GREEN_REL_MARGIN);
+    }
+
+    static String solverWorkText(int iterations, float omegaFirst, float omegaRest) {
+        if (iterations <= 0) {
+            return "SOR: iters=0  w=—";
+        }
+        float minOmega = omegaFirst;
+        float maxOmega = omegaFirst;
+        if (iterations > 1 && Float.isFinite(omegaRest)) {
+            minOmega = Math.min(minOmega, omegaRest);
+            maxOmega = Math.max(maxOmega, omegaRest);
+        }
+        if (!Float.isFinite(minOmega)) {
+            return String.format(Locale.ROOT, "SOR: iters=%d  w=—", iterations);
+        }
+        if (minOmega == maxOmega) {
+            return String.format(Locale.ROOT, "SOR: iters=%d  w=%.3g", iterations, maxOmega);
+        }
+        return String.format(Locale.ROOT, "SOR: iters=%d  w=%.3g..%.3g", iterations, minOmega, maxOmega);
+    }
+
     static String solverTrendArrow(float[] spark) {
         if (spark == null || spark.length < 4) {
             return "-";
@@ -1503,12 +1699,16 @@ public final class TemperatureMapDebug {
 
         /// Последний сэмпл невязки SOR по клетке под курсором + её история за тики.
         private record SolverSnapshot(int cellX, int cellY, float residual, float absResidual,
-                                      boolean valid, float[] spark) {
-            static final SolverSnapshot EMPTY = new SolverSnapshot(-1, -1, 0f, 0f, false, new float[0]);
+                                      float gaussDelta, float gaussResidual, int sorIterations,
+                                      float sorOmegaFirst, float sorOmegaRest,
+                                      boolean valid, float[] spark, float[] gaussSpark) {
+            static final SolverSnapshot EMPTY = new SolverSnapshot(-1, -1, 0f, 0f, Float.NaN, Float.NaN,
+                    0, Float.NaN, Float.NaN, false, new float[0], new float[0]);
         }
 
         private final Object solverLock = new Object();
         private final ArrayDeque<Float> solverHistory = new ArrayDeque<>();
+        private final ArrayDeque<Float> gaussHistory = new ArrayDeque<>();
         private int solverCellX = -1;
         private int solverCellY = -1;
         private volatile SolverSnapshot solverSnapshot = SolverSnapshot.EMPTY;
@@ -1619,7 +1819,7 @@ public final class TemperatureMapDebug {
                             "Ctrl+ЛКМ: перемещение  |  Колесо: зум  |  Space: пауза  |  Esc: выход",
                             10, 60);
                     drawShadowedText(g,
-                            "E: T/P + SORres  |  F3+D / Ctrl+P: profiler (F3+R сброс)  |  Удержание кнопок — создание",
+                            "E: T/P + SORres + Gauss + iters/w  |  F3+D / Ctrl+P: profiler (F3+R сброс)  |  Удержание кнопок — создание",
                             10, 78);
                     Readout r = readout;
                     if (readoutEnabled.get() && r != null && r != Readout.EMPTY
@@ -1629,27 +1829,56 @@ public final class TemperatureMapDebug {
                         // Вторая строка: невязка SOR именно по клетке под курсором и её тренд за тики.
                         SolverSnapshot snap = solverSnapshot;
                         String solverText = null;
+                        String gaussText = null;
+                        String gaussResText = null;
+                        String workText = null;
                         float[] spark = null;
+                        float[] gaussSpark = null;
                         if (snap != null && snap.cellX == r.worldX && snap.cellY == r.worldY) {
                             if (snap.valid) {
                                 solverText = String.format(Locale.ROOT, "|SORres|: %.3g %s",
                                         snap.absResidual, solverTrendArrow(snap.spark));
+                                if (Float.isFinite(snap.gaussDelta)) {
+                                    gaussText = String.format(Locale.ROOT, "err(SOR)=|SOR-Gauss15|: %.3g", snap.gaussDelta);
+                                    gaussResText = String.format(Locale.ROOT, "res(Gauss15): %.2g", snap.gaussResidual);
+                                } else {
+                                    gaussText = "Gauss15: —";
+                                }
+                                workText = solverWorkText(snap.sorIterations, snap.sorOmegaFirst, snap.sorOmegaRest);
                                 spark = snap.spark;
+                                gaussSpark = snap.gaussSpark;
                             } else {
                                 // Твёрдая клетка: SOR там не живёт — объясняем, а не молча схлопываем бокс.
                                 solverText = "SORres: —";
+                                gaussText = "Gauss15: —";
+                                workText = "SOR: iters=0  w=—";
                             }
                         }
                         g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 13));
                         FontMetrics fm = g.getFontMetrics();
                         int th = fm.getHeight();
                         int sparkCount = spark != null ? Math.min(spark.length, 48) : 0;
-                        int sparkW = sparkCount > 1 ? sparkCount * 2 + 4 : 0;
-                        int tw = fm.stringWidth(readoutText);
+                        int sparkW = sparkCount > 1 ? sparkCount * 2 + 2 : 0;
+                        int labelW = 0;
                         if (solverText != null) {
-                            tw = Math.max(tw, fm.stringWidth(solverText) + sparkW);
+                            labelW = Math.max(labelW, fm.stringWidth(solverText));
                         }
-                        int boxH = th + 2 + (solverText != null ? th + 4 : 0);
+                        if (gaussText != null) {
+                            labelW = Math.max(labelW, fm.stringWidth(gaussText));
+                        }
+                        int tw = fm.stringWidth(readoutText);
+                        if (gaussResText != null) {
+                            tw = Math.max(tw, fm.stringWidth(gaussResText));
+                        }
+                        if (workText != null) {
+                            tw = Math.max(tw, fm.stringWidth(workText));
+                        }
+                        if (sparkW > 0 && labelW > 0) {
+                            tw = Math.max(tw, labelW + 10 + sparkW);
+                        }
+                        int lines = 1 + (solverText != null ? 1 : 0) + (gaussText != null ? 1 : 0)
+                                + (gaussResText != null ? 1 : 0) + (workText != null ? 1 : 0);
+                        int boxH = lines * th + (lines - 1) * 2 + 4;
                         int bx = r.x + 16;
                         int by = r.y + 16;
                         if (bx + tw + 8 > getWidth()) {
@@ -1667,19 +1896,50 @@ public final class TemperatureMapDebug {
                             int line2Y = by + th + 2 + fm.getAscent();
                             drawShadowedText(g, solverText, bx + 4, line2Y);
                             if (sparkW > 0) {
+                                int sparkStart = spark.length - sparkCount;
                                 float max = 0f;
-                                for (int i = spark.length - sparkCount; i < spark.length; i++) {
+                                for (int i = sparkStart; i < spark.length; i++) {
                                     max = Math.max(max, spark[i]);
+                                    if (gaussSpark != null && i < gaussSpark.length && Float.isFinite(gaussSpark[i])) {
+                                        max = Math.max(max, gaussSpark[i]);
+                                    }
                                 }
-                                int sparkX = bx + 4 + fm.stringWidth(solverText) + 6;
-                                int baseY = by + boxH - 3;
-                                g.setColor(new Color(80, 200, 255));
+                                int sparkX = bx + 4 + labelW + 10;
+                                int blueBaseY = by + 2 * th + 3;
+                                int errorBaseY = by + 3 * th + 5;
+                                Color sparkBlue = new Color(80, 200, 255);
+                                Color sparkGreen = new Color(70, 220, 100);
+                                Color sparkRed = new Color(255, 80, 70);
                                 for (int i = 0; i < sparkCount; i++) {
-                                    float v = spark[spark.length - sparkCount + i];
+                                    int x = sparkX + i * 2;
+                                    float v = spark[sparkStart + i];
                                     int bh = max > 0 ? Math.max(1, Math.round(11f * v / max)) : 1;
-                                    g.fillRect(sparkX + i * 2, baseY - bh, 1, bh);
+                                    g.setColor(sparkBlue);
+                                    g.fillRect(x, blueBaseY - bh, 1, bh);
+                                    if (gaussSpark == null || sparkStart + i >= gaussSpark.length
+                                            || !Float.isFinite(gaussSpark[sparkStart + i])) {
+                                        continue;
+                                    }
+                                    float gaussValue = gaussSpark[sparkStart + i];
+                                    int gh = gaussValue > 0 && max > 0 ? Math.max(1, Math.round(11f * gaussValue / max)) : 0;
+                                    if (gh > 0) {
+                                        g.setColor(solverErrorIsRed(v, gaussValue) ? sparkRed : sparkGreen);
+                                        g.fillRect(x, errorBaseY - gh, 1, gh);
+                                    }
                                 }
                             }
+                        }
+                        if (gaussText != null) {
+                            int line3Y = by + 2 * (th + 2) + fm.getAscent();
+                            drawShadowedText(g, gaussText, bx + 4, line3Y);
+                        }
+                        if (gaussResText != null) {
+                            int line4Y = by + 3 * (th + 2) + fm.getAscent();
+                            drawShadowedText(g, gaussResText, bx + 4, line4Y);
+                        }
+                        if (workText != null) {
+                            int line5Y = by + 4 * (th + 2) + fm.getAscent();
+                            drawShadowedText(g, workText, bx + 4, line5Y);
                         }
                     }
                     if (ScopeProfiler.isEnabled()) {
@@ -2271,25 +2531,47 @@ public final class TemperatureMapDebug {
                 return;
             }
             boolean valid = !isSolverBoundaryCell(h.worldX(), h.worldY());
-            float residual = valid ? solverResidual(world, TemperatureMap.getDensity(),
-                    TemperatureMap.getDivergence(), h.worldX(), h.worldY()) : 0f;
+            float[] density = TemperatureMap.getDensity();
+            float[] divergence = TemperatureMap.getDivergence();
+            float residual = valid ? solverResidual(world, density, divergence, h.worldX(), h.worldY()) : 0f;
+            GaussSolve gaussSolve = valid
+                    ? solverGaussSolve(world, density, divergence, h.worldX(), h.worldY())
+                    : GaussSolve.INVALID;
+            float gaussDelta = Float.isFinite(gaussSolve.value())
+                    ? Math.abs(density[TemperatureMap.pos2index(h.worldX(), h.worldY())] - gaussSolve.value())
+                    : Float.NaN;
+            TemperatureMap.SorCellStats sorStats = valid
+                    ? TemperatureMap.lastSorStats(h.worldX(), h.worldY())
+                    : TemperatureMap.SorCellStats.NONE;
             synchronized (solverLock) {
                 if (h.worldX() != solverCellX || h.worldY() != solverCellY) {
                     solverHistory.clear();
+                    gaussHistory.clear();
                     solverCellX = h.worldX();
                     solverCellY = h.worldY();
                 }
                 solverHistory.addLast(Math.abs(residual));
+                gaussHistory.addLast(gaussDelta);
                 while (solverHistory.size() > 48) {
                     solverHistory.removeFirst();
+                }
+                while (gaussHistory.size() > 48) {
+                    gaussHistory.removeFirst();
                 }
                 float[] spark = new float[solverHistory.size()];
                 int i = 0;
                 for (Float v : solverHistory) {
                     spark[i++] = v;
                 }
+                float[] gaussSpark = new float[gaussHistory.size()];
+                i = 0;
+                for (Float v : gaussHistory) {
+                    gaussSpark[i++] = v;
+                }
                 solverSnapshot = new SolverSnapshot(h.worldX(), h.worldY(), residual,
-                        Math.abs(residual), valid, spark);
+                        Math.abs(residual), gaussDelta, gaussSolve.residual(),
+                        sorStats.iterations(), sorStats.omegaFirst(), sorStats.omegaRest(),
+                        valid, spark, gaussSpark);
             }
             SwingUtilities.invokeLater(panel::repaint);
         }
@@ -2297,6 +2579,7 @@ public final class TemperatureMapDebug {
         private void clearSolverHistory() {
             synchronized (solverLock) {
                 solverHistory.clear();
+                gaussHistory.clear();
                 solverCellX = -1;
                 solverCellY = -1;
                 solverSnapshot = SolverSnapshot.EMPTY;
@@ -2491,7 +2774,7 @@ public final class TemperatureMapDebug {
                               --output PATH                     mp4 output (--no-video to disable)
                               --snapshots DIR                   PNG snapshots (default off with --window)
                               --dump DIR                        real-world dump dir (default tmp/world_dump)
-                              --window                          realtime Swing window: LMB heat cube, RMB cold cube, MMB explosion, Ctrl+LMB pan, wheel zoom, E readout (T/P + |SORres| trend under cursor), F3+D / Ctrl+P profiler table (F3+R reset), SPACE pause, ESC close
+                              --window                          realtime Swing window: LMB heat cube, RMB cold cube, MMB explosion, Ctrl+LMB pan, wheel zoom, E readout (T/P + |SORres| trend + |SOR-Gauss15| 15x15 local solve + SOR iters/w under cursor), F3+D / Ctrl+P profiler table (F3+R reset), SPACE pause, ESC close
                               --gpu                             GPU host (TherMapGpu) via hidden OpenGL 4.6 context; falls back to CPU if unavailable. Window/log show the actual backend
                               --bottom-temp C                   bottom heat for scenario real (default 900)
                               --tick-rate N                     realtime simulation ticks/sec with --window (default 10)

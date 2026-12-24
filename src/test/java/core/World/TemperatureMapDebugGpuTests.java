@@ -4,6 +4,7 @@ import java.awt.GraphicsEnvironment;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Execution;
@@ -334,6 +335,101 @@ final class TemperatureMapDebugGpuTests {
         density[stoneIdx] = 99f;
         float[] uniformDiv = new float[density.length];
         assertEquals(0f, TemperatureMapDebug.solverResidual(w, density, uniformDiv, 7, 8), 1e-6);
+    }
+
+    @Test
+    void solverGaussDeltaMatchesDirectSolve() {
+        World w = TemperatureMapDebug.createHeadlessWorld(16, 16, 7L);
+        TemperatureMapDebug.initHeadlessTemperatureMap();
+        float[] density = TemperatureMap.getDensity();
+        float[] divergence = TemperatureMap.getDivergence();
+        int width = w.sizeX;
+        int height = w.sizeY;
+
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                density[TemperatureMap.pos2index(x, y)] = x * 3f + y * 2f;
+            }
+        }
+        for (int y = 1; y < height - 1; y++) {
+            for (int x = 0; x < width; x++) {
+                int idx = TemperatureMap.pos2index(x, y);
+                float p = density[idx];
+                float pL = TemperatureMapDebug.isSolverBoundaryCell(x - 1, y) ? p : density[TemperatureMap.pos2index(x - 1, y)];
+                float pR = TemperatureMapDebug.isSolverBoundaryCell(x + 1, y) ? p : density[TemperatureMap.pos2index(x + 1, y)];
+                float pD = TemperatureMapDebug.isSolverBoundaryCell(x, y - 1) ? p : density[TemperatureMap.pos2index(x, y - 1)];
+                float pU = y + 1 >= height ? 0f
+                        : (TemperatureMapDebug.isSolverBoundaryCell(x, y + 1) ? p : density[TemperatureMap.pos2index(x, y + 1)]);
+                divergence[idx] = 4f * p - (pL + pR + pD + pU);
+            }
+        }
+
+        float exact = 3f * 4 + 2f * 4;
+        TemperatureMapDebug.GaussSolve solve = TemperatureMapDebug.solverGaussSolve(w, density, divergence, 4, 4);
+        assertEquals(exact, solve.value(), 1e-4f);
+        assertEquals(0f, solve.residual(), 1e-3f);
+        assertEquals(exact, TemperatureMapDebug.solverGaussValue(w, density, divergence, 4, 4), 1e-4f);
+        assertEquals(0f, TemperatureMapDebug.solverGaussDelta(w, density, divergence, 4, 4), 1e-4f);
+
+        density[TemperatureMap.pos2index(4, 4)] = exact + 3f;
+        assertEquals(exact, TemperatureMapDebug.solverGaussValue(w, density, divergence, 4, 4), 1e-4f);
+        assertEquals(3f, TemperatureMapDebug.solverGaussDelta(w, density, divergence, 4, 4), 1e-4f);
+    }
+
+    @Test
+    void solverGaussInvalidForBoundaryCell() {
+        World w = TemperatureMapDebug.createHeadlessWorld(16, 16, 7L);
+        Block stone = Global.content.blockById("stone");
+        w.set(8, 8, stone, false);
+        TemperatureMapDebug.initHeadlessTemperatureMap();
+        float[] density = TemperatureMap.getDensity();
+        float[] divergence = TemperatureMap.getDivergence();
+        Arrays.fill(density, 2f);
+        Arrays.fill(divergence, 0f);
+
+        assertTrue(Float.isNaN(TemperatureMapDebug.solverGaussValue(w, density, divergence, 8, 8)));
+        assertTrue(Float.isNaN(TemperatureMapDebug.solverGaussDelta(w, density, divergence, 8, 8)));
+        assertTrue(Float.isNaN(TemperatureMapDebug.solverGaussValue(w, density, divergence, 4, 0)));
+        assertEquals(2f, TemperatureMapDebug.solverGaussValue(w, density, divergence, 4, 4), 1e-5f);
+        assertEquals(0f, TemperatureMapDebug.solverGaussDelta(w, density, divergence, 4, 4), 1e-5f);
+    }
+
+    @Test
+    void sorStatsReportPerCellIterationsAndOmega() {
+        World w = TemperatureMapDebug.createHeadlessWorld(64, 64, 3L);
+        TemperatureMapDebug.initHeadlessTemperatureMap(false);
+        TemperatureMap.markChunkActive(0, 0);
+        try (BatchScope scope = new BatchScope(w.genPool)) {
+            TemperatureMap.update(scope);
+            scope.awaitAll();
+        }
+        assertEquals(TemperatureMap.TickBackend.CPU, TemperatureMap.lastTickBackend());
+
+        TemperatureMap.SorCellStats active = TemperatureMap.lastSorStats(16, 16);
+        assertEquals(4, active.iterations());
+        assertEquals(1.8f, active.omegaFirst(), 1e-6f);
+        assertEquals(1.8f, active.omegaRest(), 1e-6f);
+
+        TemperatureMap.SorCellStats inactive = TemperatureMap.lastSorStats(48, 48);
+        assertEquals(0, inactive.iterations());
+        assertTrue(Float.isNaN(inactive.omegaFirst()));
+        assertEquals(0, TemperatureMap.lastSorStats(16, 0).iterations());
+        assertEquals(0, TemperatureMap.lastSorStats(16, 63).iterations());
+    }
+
+    @Test
+    void solverErrorColorClampsNoiseToGreen() {
+        assertFalse(TemperatureMapDebug.solverErrorIsRed(0.033f, 0.0731f));
+        assertFalse(TemperatureMapDebug.solverErrorIsRed(2f, 2.1f));
+        assertTrue(TemperatureMapDebug.solverErrorIsRed(4.22f, 6.98f));
+        assertTrue(TemperatureMapDebug.solverErrorIsRed(2f, 2.5f));
+    }
+
+    @Test
+    void solverWorkTextFormatsIterationsAndOmega() {
+        assertEquals("SOR: iters=0  w=—", TemperatureMapDebug.solverWorkText(0, Float.NaN, Float.NaN));
+        assertEquals("SOR: iters=4  w=1.80", TemperatureMapDebug.solverWorkText(4, 1.8f, 1.8f));
+        assertEquals("SOR: iters=4  w=1.80..1.90", TemperatureMapDebug.solverWorkText(4, 1.8f, 1.9f));
     }
 
     @Test

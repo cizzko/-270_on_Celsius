@@ -765,6 +765,52 @@ public final class TemperatureMap implements Disposable {
         return lastTickBackend;
     }
 
+    public record SorCellStats(int iterations, float omegaFirst, float omegaRest) {
+        public static final SorCellStats NONE = new SorCellStats(0, Float.NaN, Float.NaN);
+    }
+
+    public static SorCellStats lastSorStats(int x, int y) {
+        TickBackend backend = lastTickBackend;
+        if (backend == TickBackend.SKIPPED || boundaryMask == null || WORLD_HEIGHT < 3) {
+            return SorCellStats.NONE;
+        }
+        if (y < 1 || y >= WORLD_HEIGHT - 1) {
+            return SorCellStats.NONE;
+        }
+        int wx = wrapX(x);
+        int idx = y * WORLD_WIDTH + wx;
+        if (FixedBitset.isSet(boundaryMask, idx)) {
+            return SorCellStats.NONE;
+        }
+        if (backend == TickBackend.GPU) {
+            TherMapGpu gpu = gpuHost;
+            if (gpu == null || !gpu.lastSorCovers(wx, y)) {
+                return SorCellStats.NONE;
+            }
+            return new SorCellStats(gpu.lastSorIterations(), gpu.lastSorOmegaFirst(), gpu.lastSorOmegaRest());
+        }
+        TherMapCpu cpu = cpuHost;
+        if (cpu == null || !lastActiveChunkContains(wx, y)) {
+            return SorCellStats.NONE;
+        }
+        return new SorCellStats(cpu.lastSorIterations(), cpu.lastSorOmegaFirst(), cpu.lastSorOmegaRest());
+    }
+
+    private static boolean lastActiveChunkContains(int x, int y) {
+        if (activeChunkIndices == null || activeChunkCount == 0) {
+            return false;
+        }
+        int cx = x >> chunkShift;
+        int cy = y >> chunkShift;
+        for (int i = 0; i < activeChunkCount; i++) {
+            int packed = activeChunkIndices[i];
+            if ((packed >> 16) == cx && (packed & 0xFFFF) == cy) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static TherMapGpu gpuHost() {
         return gpuHost;
     }

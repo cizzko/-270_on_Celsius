@@ -18,8 +18,23 @@ public final class TherMapCpu {
     private float[] tempsNext;
     private float[] vxNext;
     private float[] vyNext;
+    private int lastSorIterations;
+    private float lastSorOmegaFirst = Float.NaN;
+    private float lastSorOmegaRest = Float.NaN;
 
     TherMapCpu() {
+    }
+
+    int lastSorIterations() {
+        return lastSorIterations;
+    }
+
+    float lastSorOmegaFirst() {
+        return lastSorOmegaFirst;
+    }
+
+    float lastSorOmegaRest() {
+        return lastSorOmegaRest;
     }
 
     void ensureFallbackBuffers() {
@@ -65,6 +80,9 @@ public final class TherMapCpu {
 
     void update(BatchScope scope, boolean simplifyThisFrame, int currentParity, boolean fallback) {
         ensureFallbackBuffers();
+        lastSorIterations = 0;
+        lastSorOmegaFirst = Float.NaN;
+        lastSorOmegaRest = Float.NaN;
 
         String simulateScope = fallback ? "cpu.simulateFallback" : "cpu.simulate";
         long profSimulate = ScopeProfiler.begin();
@@ -373,6 +391,9 @@ public final class TherMapCpu {
             if (simplifyThisFrame && SIMPLIFY_SOR) {
                 iterations = Math.max(SOR_MIN_ITERATIONS, iterations >> 1);
             }
+            lastSorIterations = iterations;
+            lastSorOmegaFirst = FIRST_SOR_OMEGA;
+            lastSorOmegaRest = SOR_OMEGA;
 
             float divergenceScale = -0.5f * PRESSURE_K / DT;
             scope.submit(0, activeChunkCount, (startChunkIdx, endChunkIdx) -> {
