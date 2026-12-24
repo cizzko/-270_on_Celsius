@@ -3,9 +3,9 @@ uniform vec2  u_camera_size;
 uniform float u_time;
 uniform float u_visCut;
 uniform float u_zoom;
-uniform float u_flat;
-uniform float u_maskOverlay;
-uniform float u_useGpuHaze;
+uniform bool  u_flat;
+uniform bool  u_maskOverlay;
+uniform bool  u_useGpuHaze;
 uniform int   u_hazeMode;
 uniform int   u_ageMax;
 uniform float u_sigmaLow;
@@ -73,7 +73,7 @@ void main() {
     float intensity = 0.0;
     vec2 worldPos;
 
-    if (u_useGpuHaze > 0.5) {
+    if (u_useGpuHaze) {
         worldPos = v_world;
         int bx = int(floor(worldPos.x));
         int by = int(floor(worldPos.y));
@@ -115,14 +115,14 @@ void main() {
             return;
         }
     } else {
-        if (u_flat > 0.5) {
+        if (u_flat) {
             fragColor = texture(u_scene, v_uv);
             return;
         }
 
         intensity = v_intensity;
 
-        if (u_maskOverlay > 0.5) {
+        if (u_maskOverlay) {
             float overlayIntensity = v_intensity;
             fragColor = vec4(vec3(overlayIntensity), overlayIntensity);
             return;

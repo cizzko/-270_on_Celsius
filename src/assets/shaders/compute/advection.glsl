@@ -26,14 +26,14 @@ int wrapX(int v) {
 }
 
 float sampleField(int which, int idx, int x, int y,
-                            inout double rayX, inout float rayY,
+                            inout float rayX, inout float rayY,
                             bool useSolidFallback, float fallback) {
     int w = u_worldWidth, h = u_worldHeight;
     int sampleX = wrapX(int(rayX));
     int sampleY = clamp(int(rayY), 0, h - 1);
 
     if (solidAt(y * w + wrapX(sampleX))) {
-        rayX = double(x);
+        rayX = float(x);
     }
     if (solidAt(sampleY * w + x)) {
         rayY = float(y);
@@ -42,7 +42,7 @@ float sampleField(int which, int idx, int x, int y,
     int finalSampleX = wrapX(int(rayX));
     int finalSampleY = clamp(int(rayY), 0, h - 1);
     if (solidAt(finalSampleY * w + wrapX(finalSampleX))) {
-        rayX = double(x);
+        rayX = float(x);
         rayY = float(y);
     }
 
@@ -51,28 +51,28 @@ float sampleField(int which, int idx, int x, int y,
     int x1 = wrapX(x0 + 1);
     int y0 = clamp(int(rayY), 0, h - 2);
     int y1 = y0 + 1;
-    precise float s1 = float(rayX - double(xi));
-    precise float s0 = 1.0 - s1;
-    precise float t1 = rayY - float(y0);
-    precise float t0 = 1.0 - t1;
+    float s1 = float(rayX - float(xi));
+    float s0 = 1.0 - s1;
+    float t1 = rayY - float(y0);
+    float t0 = 1.0 - t1;
 
     int i00 = y0 * w + wrapX(x0);
     int i01 = y1 * w + wrapX(x0);
     int i10 = y0 * w + x1;
     int i11 = y1 * w + x1;
 
-    precise float v00 = (useSolidFallback && solidAt(i00)) ? fallback
+    float v00 = (useSolidFallback && solidAt(i00)) ? fallback
             : (which == 0 ? tIn[i00] : (which == 1 ? vxIn[i00] : vyIn[i00]));
-    precise float v01 = (useSolidFallback && solidAt(i01)) ? fallback
+    float v01 = (useSolidFallback && solidAt(i01)) ? fallback
             : (which == 0 ? tIn[i01] : (which == 1 ? vxIn[i01] : vyIn[i01]));
-    precise float v10 = (useSolidFallback && solidAt(i10)) ? fallback
+    float v10 = (useSolidFallback && solidAt(i10)) ? fallback
             : (which == 0 ? tIn[i10] : (which == 1 ? vxIn[i10] : vyIn[i10]));
-    precise float v11 = (useSolidFallback && solidAt(i11)) ? fallback
+    float v11 = (useSolidFallback && solidAt(i11)) ? fallback
             : (which == 0 ? tIn[i11] : (which == 1 ? vxIn[i11] : vyIn[i11]));
 
-    precise float inner0 = fma(t0, v00, t1 * v01);
-    precise float inner1 = fma(t0, v10, t1 * v11);
-    precise float result = fma(s0, inner0, s1 * inner1);
+    float inner0 = fma(t0, v00, t1 * v01);
+    float inner1 = fma(t0, v10, t1 * v11);
+    float result = fma(s0, inner0, s1 * inner1);
     return result;
 }
 
@@ -100,21 +100,21 @@ void main() {
     }
 
     precise float rayY = clamp(float(y) - vyHere * u_dt, 0.5, float(h) - 1.5);
-    double rayX = double(double(x) - double(vxHere) * double(u_dt));
-    rayX = mod(rayX, double(w));
+    float rayX = float(float(x) - float(vxHere) * float(u_dt));
+    rayX = mod(rayX, float(w));
     if (rayX < 0.0) {
-        rayX += double(w);
+        rayX += float(w);
     }
 
-    double rxT = rayX;
+    float rxT = rayX;
     float ryT = rayY;
     tOut[idx] = sampleField(0, idx, wx, yy, rxT, ryT, true, tIn[idx]);
 
-    double rxVx = rayX;
+    float rxVx = rayX;
     float ryVx = rayY;
     vxOut[idx] = sampleField(1, idx, wx, yy, rxVx, ryVx, false, 0.0);
 
-    double rxVy = rayX;
+    float rxVy = rayX;
     float ryVy = rayY;
     vyOut[idx] = sampleField(2, idx, wx, yy, rxVy, ryVy, false, 0.0);
 }

@@ -16,6 +16,7 @@ import core.*;
 import core.World.PerlinNoiseGenerator;
 import core.World.TemperatureMap;
 import core.World.World;
+import core.World.WorldDump;
 import core.World.WorldUtils;
 import core.content.blocks.Block.Type;
 import core.content.blocks.Block;
@@ -91,6 +92,7 @@ public class WorldGeneratorTMP {
                             () -> TemperatureMap.generate()))
                     .thenRun(() -> {
                         log("generating done! Total time: " + (System.currentTimeMillis() - totalStartTime) + "ms");
+                        WorldDump.dumpAsync(world);
                         Debug.saveWorldImage();
                         scheduler.post(() -> startGame(playGameScene));
                     })
@@ -117,6 +119,7 @@ public class WorldGeneratorTMP {
                             () -> spawnPlayer()))
                     .thenRun(() -> {
                         log("generating done! Total time: " + (System.currentTimeMillis() - totalStartTime) + "ms");
+                        WorldDump.dumpAsync(world);
                         Debug.saveWorldImage();
                         scheduler.post(() -> startGame(playGameScene));
                     })

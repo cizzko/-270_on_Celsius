@@ -47,6 +47,16 @@ public final class TherMapCpu {
         }
     }
 
+    void addTempBackRange(int startIdx, int count, float delta) {
+        float[] back = tempsNext;
+        if (back == null) {
+            return;
+        }
+        for (int i = startIdx; i < startIdx + count; i++) {
+            back[i] += delta;
+        }
+    }
+
     void setTempBack(int idx, float temp) {
         if (tempsNext != null) {
             tempsNext[idx] = temp;
@@ -232,8 +242,8 @@ public final class TherMapCpu {
                         if (y > 0 && FixedBitset.isSet(blockSolid, yRowD + wx) && nextVy < 0f) {
                             float fallSpeed = Math.abs(nextVy);
                             nextVy = 0f;
-                            float splashBoost = fallSpeed * 1.8f;
                             if (Math.abs(nextVx) >= VELOCITY_CUTOFF) {
+                                float splashBoost = fallSpeed * 1.8f;
                                 nextVx += Math.copySign(splashBoost, nextVx);
                             }
                         }

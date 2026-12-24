@@ -32,6 +32,8 @@ import static core.World.WorldGenerator.WorldGeneratorConstants.*;
 // TODO Есть куда стремиться
 //  1) Ветер не реализован
 //  2) Формула хеттрансфера для сущностей уехала кудат
+//  3) Решатель плох для взрывов
+//  3) Плохо распространение температур во горизонтали "поток упирается в края пещеры"
 public final class TemperatureMap implements Disposable {
     private static final Logger log = LogManager.getLogger("TherMap");
 
@@ -296,11 +298,8 @@ public final class TemperatureMap implements Disposable {
         temps = new float[length];
 
         density = null;
-
         vx = null;
-
         vy = null;
-
         divergence = null;
 
         blockSolid = FixedBitset.createBitSet(length);
@@ -327,6 +326,7 @@ public final class TemperatureMap implements Disposable {
         activeChunkIndices = new int[chunkCount];
         activeChunkCount = 0;
         snapPrimed = false;
+        lastTickBackend = TickBackend.SKIPPED;
         cpuHost = null;
         TherMapGpu gpu = gpuHost;
         if (gpu != null) {
@@ -570,6 +570,53 @@ public final class TemperatureMap implements Disposable {
     }
 
     /**
+     * Помечает чанки, пересекающиеся с прямоугольником {@code [startX,endX) x [startY,endY)},
+     * расширенным на одну клетку в каждую сторону — ровно тот набор, который выставили бы
+     * поблочные вызовы {@code markAreaActive(x, y, 1)} по каждой клетке прямоугольника
+     * (отсюда и работали бы вызовы {@link #addTemp}). Мир замкнут по X, поэтому чанк за
+     * правым краем заворачивается на левый — как в {@link #markAreaActive}.
+     */
+    static void markRectActive(int startX, int startY, int endX, int endY) {
+        if (chunksX <= 0 || chunksY <= 0 || WORLD_WIDTH <= 0
+                || startX >= endX || startY >= endY) {
+            return;
+        }
+        int minCy = Math.clamp((startY - 1) >> chunkShift, 0, chunksY - 1);
+        int maxCy = Math.clamp(endY >> chunkShift, 0, chunksY - 1);
+        boolean coversWholeRing = (long) (endX - startX) + 2 >= WORLD_WIDTH;
+        if (coversWholeRing) {
+            for (int cy = minCy; cy <= maxCy; cy++) {
+                for (int cx = 0; cx < chunksX; cx++) {
+                    markChunkActive(cx, cy);
+                }
+            }
+            return;
+        }
+        // Интервал по X — как в markAreaActive: колонки заворачиваются по модулю
+        // WORLD_WIDTH. Сырой сдвиг вида endX >> chunkShift ошибся бы, когда ширина
+        // мира не кратна размеру чанка: клетка у правого края достаёт через шов
+        // до колонки 0 (чанк 0), а не до «чанка chunksX».
+        int startCol = Math.floorMod(startX - 1, WORLD_WIDTH);
+        int endCol = Math.floorMod(endX, WORLD_WIDTH);
+        int startCx = startCol >> chunkShift;
+        int endCx = endCol >> chunkShift;
+        for (int cy = minCy; cy <= maxCy; cy++) {
+            if (startCol > endCol) {
+                for (int cx = startCx; cx < chunksX; cx++) {
+                    markChunkActive(cx, cy);
+                }
+                for (int cx = 0; cx <= endCx; cx++) {
+                    markChunkActive(cx, cy);
+                }
+            } else {
+                for (int cx = startCx; cx <= endCx; cx++) {
+                    markChunkActive(cx, cy);
+                }
+            }
+        }
+    }
+
+    /**
      * Забирает накопленные метки в activeChunkIndices. Слова nextActiveChunks
      * забираются атомарно, поэтому метка из другого потока, пришедшая во время
      * подготовки, не теряется: она либо попадёт в этот тик, либо останется
@@ -653,6 +700,7 @@ public final class TemperatureMap implements Disposable {
                 // Previous viewport readback still in flight behind a deep GPU queue.
                 // Skip the whole tick before anything is consumed; the next scheduled
                 // tick retries once the fence signals.
+                lastTickBackend = TickBackend.SKIPPED;
                 return;
             }
         }
@@ -677,6 +725,7 @@ public final class TemperatureMap implements Disposable {
             avgFrameTimeNs = 0f;
             consecutiveGoodFrames = 0;
             simplifyNextFrame = false;
+            lastTickBackend = TickBackend.SKIPPED;
             return;
         }
 
@@ -688,6 +737,7 @@ public final class TemperatureMap implements Disposable {
                 ScopeProfiler.end("cpu.flushTempDirty", prof);
             }
             if (gpu.tick(frameStartNanos, (tick + 1) & 3)) {
+                lastTickBackend = TickBackend.GPU;
                 accumFpsBookkeeping(frameStartNanos);
                 return;
             }
@@ -701,7 +751,19 @@ public final class TemperatureMap implements Disposable {
         }
 
         ensureCpuHost().update(scope, simplifyThisFrame, currentParity, gpu != null);
+        lastTickBackend = TickBackend.CPU;
         accumFpsBookkeeping(frameStartNanos);
+    }
+
+    /// Фактический бэкенд последнего завершённого update(): GPU-тик, CPU-тик
+    /// (в т.ч. fallback после неудачного GPU-тика) или пропуск (нет активных чанков /
+    /// GPU backlog). Дебаггеру и телеметрии нельзя полагаться только на наличие gpuHost.
+    public enum TickBackend { GPU, CPU, SKIPPED }
+
+    private static volatile TickBackend lastTickBackend = TickBackend.SKIPPED;
+
+    public static TickBackend lastTickBackend() {
+        return lastTickBackend;
     }
 
     public static TherMapGpu gpuHost() {
@@ -767,9 +829,11 @@ public final class TemperatureMap implements Disposable {
 
 
     public static boolean initGpu() {
-        GameSettings.EffectsQuality quality = gameSettings != null && gameSettings.render != null ? gameSettings.render.effectsQuality : null;
-        HAZE_MODE = quality == GameSettings.EffectsQuality.MEDIUM ? 2 : 1;
-        if (gpuHost != null
+        if (gameSettings != null && gameSettings.render != null
+                && gameSettings.render.effectsQuality != null) {
+            HAZE_MODE = gameSettings.render.effectsQuality.hazeMode;
+        }
+        if (gpuHost != null && gpuHost.isInited()
                 && gpuHost.width() == WORLD_WIDTH && gpuHost.height() == WORLD_HEIGHT) {
             return true;
         }
@@ -795,13 +859,16 @@ public final class TemperatureMap implements Disposable {
     }
 
     public static void disposeGpu() {
-        if (gpuHost != null) {
+        // Ссылку сбрасываем ДО dispose: Error внутри dispose не должен оставить
+        // статике мёртвый хост, который следующие запуски примут за живой.
+        TherMapGpu gpu = gpuHost;
+        gpuHost = null;
+        if (gpu != null) {
             try {
-                gpuHost.dispose();
-            } catch (Exception e) {
+                gpu.dispose();
+            } catch (Throwable e) {
                 log.error("", e);
             }
-            gpuHost = null;
         }
         // Runs on the render thread: drop timer queries left over from the old world so
         // their results are not attributed to the next one.
@@ -811,10 +878,22 @@ public final class TemperatureMap implements Disposable {
 
     private static volatile float[] publishedRate;
     private static volatile float[] publishedTemp;
+    private static volatile boolean snapshotPublishingEnabled = true;
 
     private static float[] tempsPrevSnap;
 
+    public static void setSnapshotPublishingEnabled(boolean enabled) {
+        snapshotPublishingEnabled = enabled;
+    }
+
+    public static boolean isSnapshotPublishingEnabled() {
+        return snapshotPublishingEnabled;
+    }
+
     static void publishTempSnapshot() {
+        if (!snapshotPublishingEnabled) {
+            return;
+        }
         int n = temps.length;
         ensureSnapBufs(n);
         if (!snapPrimed) {
@@ -923,11 +1002,7 @@ public final class TemperatureMap implements Disposable {
             emitter.addTemp(exchange);
 
             float energyPerCell = -exchange / inBoundsCount;
-            for (int cy = startY; cy < endY; cy++) {
-                for (int cx = startX; cx < endX; cx++) {
-                    addTemp(cx, cy, energyPerCell);
-                }
-            }
+            addTempRect(startX, startY, endX, endY, energyPerCell);
         });
     }
 
@@ -972,6 +1047,49 @@ public final class TemperatureMap implements Disposable {
             gpu.queueTempCell(x, y);
         }
         markAreaActive(x, y, 1);
+    }
+
+    /**
+     * Прибавляет {@code delta} ко всем клеткам прямоугольника {@code [startX,endX) x [startY,endY)}
+     * одним проходом по области — при {@code delta != 0} эквивалент поблочных {@link #addTemp}
+     * по температурам, back-буферу, GPU-очереди и помеченным чанкам, но без вызовов на
+     * клетку: индекс строки считается один раз, строки обрабатываются непрерывным сложением,
+     * back-буфер CPU и GPU-очередь грязных клеток получают цельные row-run'ы, а чанки
+     * помечаются один раз на прямоугольник. Координаты за границами мира обрезаются, как
+     * {@code addTemp} отбрасывает клетки вне мира. Нулевая прибавка — no-op: температуры не
+     * меняются, поэтому будить чанки и заливать GPU незачем. Фронт перечитывается на каждой
+     * строке, поэтому swap буферов посреди прямоугольника (вызов не с тик-потока) не разведёт
+     * фронт и back-буфер: каждая строка приземлится в оба буфера, как при поблочном addTemp.
+     */
+    public static void addTempRect(int startX, int startY, int endX, int endY, float delta) {
+        if (delta == 0f || temps == null) {
+            return;
+        }
+        int x0 = Math.max(startX, 0);
+        int x1 = Math.min(endX, WORLD_WIDTH);
+        int y0 = Math.max(startY, 0);
+        int y1 = Math.min(endY, WORLD_HEIGHT);
+        if (x0 >= x1 || y0 >= y1) {
+            return;
+        }
+        TherMapCpu cpu = cpuHost;
+        TherMapGpu gpu = gpuHost;
+        int rowLen = x1 - x0;
+        for (int y = y0; y < y1; y++) {
+            int rowStart = y * WORLD_WIDTH + x0;
+            float[] t = temps;
+            for (int i = rowStart; i < rowStart + rowLen; i++) {
+                t[i] += delta;
+            }
+            if (cpu != null) {
+                // Пишем и в back-буфер: иначе значение из фронта выбрасывается при swap.
+                cpu.addTempBackRange(rowStart, rowLen, delta);
+            }
+            if (gpu != null) {
+                gpu.queueTempRun(rowStart, rowLen);
+            }
+        }
+        markRectActive(x0, y0, x1, y1);
     }
 
     public static void setTemp(int x, int y, float temp) {

@@ -61,7 +61,7 @@ public final class TherMapGpu implements Disposable {
             MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN)
                     .withInvokeExactBehavior();
 
-    public record ThermalConsts(float buoyancyK, float gravityStrength, float damping,
+    private record ThermalConsts(float buoyancyK, float gravityStrength, float damping,
                                 float velocityDiffusion, float velocityCutoff,
                                 float condSky, float condGround,
                                 float coreTemp, float spaceTemp,
@@ -70,7 +70,7 @@ public final class TherMapGpu implements Disposable {
                                 boolean useRad, float radRate, float radTRef4,
                                 boolean useSolar, float solarFlux,
                                 boolean noVelDiffusion) {
-        public ThermalConsts(float buoyancyK, float gravityStrength, float damping,
+        ThermalConsts(float buoyancyK, float gravityStrength, float damping,
                              float velocityDiffusion, float velocityCutoff,
                              float condSky, float condGround,
                              float coreTemp, float spaceTemp) {
@@ -84,7 +84,7 @@ public final class TherMapGpu implements Disposable {
                     true, SOLAR_FLUX_DEFAULT, false);
         }
 
-        public static final ThermalConsts DEFAULTS = new ThermalConsts(
+        static final ThermalConsts DEFAULTS = new ThermalConsts(
                 BUOYANCY_K, GRAVITY_DEFAULT, DAMPING,
                 VELOCITY_DIFFUSION_DEFAULT, VELOCITY_CUTOFF_DEFAULT,
                 COND_SKY, COND_GROUND, CORE_TEMP, SPACE_TEMP);
@@ -170,7 +170,10 @@ public final class TherMapGpu implements Disposable {
 
     private boolean staticDirty = true;
     private boolean densityStale = false;
-    private int[] tempDirtyIdx = new int[1024];
+    // Грязные клетки для заливки в tInSsbo — отрезками [startIdx, startIdx+len):
+    // упакованы в long (startIdx << 32 | len), чтобы flush сортировал и сливал
+    // перекрывающиеся/стыкующиеся отрезки вместо поблочного индекса на клетку.
+    private long[] tempDirtyRuns = new long[1024];
     private int tempDirtyCount = 0;
     private int[] staticDirtyIdx = new int[1024];
     private int staticDirtyCount = 0;
@@ -247,7 +250,9 @@ public final class TherMapGpu implements Disposable {
         readbackRing = new ReadbackSlot[READBACK_RING_SIZE];
         for (int i = 0; i < readbackRing.length; i++) {
             var slot = new ReadbackSlot();
-            slot.pbo = glGenBuffers();
+            // Через createBuffer: с DSA PBO аллоцируется/мапится именованными вызовами,
+            // а glGenBuffers-имена на Mesa молча не получают storage (size=0, map=INVALID_OPERATION).
+            slot.pbo = OpenGL.createBuffer();
             readbackRing[i] = slot;
         }
         readbackNext = 0;
@@ -264,6 +269,8 @@ public final class TherMapGpu implements Disposable {
         sor = loadKernel("sor");
         pressureGradient = loadKernel("pressureGradient");
         advection = loadKernel("advection");
+        // TODO может грузить конкретный шейдер в зависимости от режима?
+        //  Тогда нужно позаботиться о том, чтобы после смены настройки подгружался/отгружался ненужный шейдер
         hazeEma = loadKernel("hazeEma");
         hazeMedium = loadKernel("hazeMedium");
 
@@ -517,7 +524,7 @@ public final class TherMapGpu implements Disposable {
         if (base + 3 < values.length) {
             return (int) INT_LE.get(values, base);
         }
-        // хвост: одна из 1..3 веток реально нужна
+        // одна из 1..3 веток реально нужна
         int v = values[base] & 0xFF;
         if (base + 1 < values.length) v |= (values[base + 1] & 0xFF) << 8;
         if (base + 2 < values.length) v |= (values[base + 2] & 0xFF) << 16;
@@ -608,6 +615,12 @@ public final class TherMapGpu implements Disposable {
         getFloat(densitySsbo, density);
     }
 
+    public void downloadDivergence(float[] divergence) {
+        requireInited();
+        checkLen(divergence, n, "divergence");
+        getFloat(divSsbo, divergence);
+    }
+
     private void fillFloat(int ssbo, float value) {
         for (int i = 0; i < n; i++) {
             uploadFloatBuf.setAtIndex(ValueLayout.JAVA_FLOAT, i, value);
@@ -673,41 +686,6 @@ public final class TherMapGpu implements Disposable {
             uploadIntBuf.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
         }
         ssboSubData(ssbo, uploadIntBuf.asSlice(0, bytes));
-    }
-
-    public void dispatchThermal(Shader shader, float dt, ThermalConsts c) {
-        dispatchThermal(shader, dt, c, COOLING_SLOPE_DEFAULT);
-    }
-
-    public void dispatchThermal(Shader shader, float dt, ThermalConsts c, float coolingSlope) {
-        requireInited();
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Solid, solidSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Mask, maskSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.TIn, tInSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.VxIn, vxInSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.VyIn, vyInSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.TOut, tOutSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.VxOut, vxOutSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.VyOut, vyOutSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Conductivity, condSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Capacity, capSsbo);
-
-        shader.use();
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_dt, dt);
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_buoyancyK, c.buoyancyK());
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_gravityStrength, c.gravityStrength());
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_damping, c.damping());
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_velocityDiffusion, c.velocityDiffusion());
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_velocityCutoff, c.velocityCutoff());
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_condSky, c.condSky());
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_condGround, c.condGround());
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_coreTemp, c.coreTemp());
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_spaceTemp, c.spaceTemp());
-        shader.setUniformFloat(Uniforms.ThermalBuoyancyShader.u_coolingSlope, coolingSlope);
-        shader.setUniformInt(Uniforms.ThermalBuoyancyShader.u_worldWidth, w);
-        shader.setUniformInt(Uniforms.ThermalBuoyancyShader.u_worldHeight, h);
-
-        dispatchKernel(w);
     }
 
     private void getFloat(int ssbo, float[] dst) {
@@ -858,6 +836,19 @@ public final class TherMapGpu implements Disposable {
                             floats.get(slot.dst, slot.dstOffset + r * slot.dstStride, slot.rw);
                         }
                     }
+                    // Харвест температурного зеркала: горячие клетки видимой области
+                    // помечают свои чанки активными, как CPU в thermal-стадии по порогу
+                    // SLEEP_TEMP_THRESHOLD. Без этого GPU-множество активных чанков —
+                    // только внешние метки (сущности/правки), и поднимающийся плюм вне
+                    // halo не попадает под проекцию давления: адвекция разрывает его
+                    // на отсоединённые пятна.
+                    if (slot.dst == temps && slot.dstStride == WORLD_WIDTH && WORLD_WIDTH > 0) {
+                        int originX = slot.dstOffset % slot.dstStride;
+                        int originY = slot.dstOffset / slot.dstStride;
+                        markHotViewportChunks(slot.dst, slot.dstOffset, slot.dstStride,
+                                originX, originY, slot.rw, slot.rh,
+                                SLEEP_TEMP_THRESHOLD, chunkShift, TemperatureMap::markChunkActive);
+                    }
                 }
             } catch (RuntimeException e) {
                 // Counted like other harvest failures so callers reissue instead of
@@ -911,6 +902,10 @@ public final class TherMapGpu implements Disposable {
     /** Number of readbacks dropped without landing in dst (failed fence/map, cancelled) since init. */
     public int failedReadbackCount() {
         return failedReadbacks;
+    }
+
+    public int pendingReadbacks() {
+        return readbackPending;
     }
 
     public boolean readbackTempRegion(int x0, int y0, int rw, int rh, float[] dst, int dstStride, int dstOffset) {
@@ -988,11 +983,7 @@ public final class TherMapGpu implements Disposable {
         }
     }
 
-    public void dispatchThermalK(Shader k, float dt, ThermalConsts c, float coolingSlope) {
-        dispatchThermalK(k, dt, c, coolingSlope, 1);
-    }
-
-    public void dispatchThermalK(Shader k, float dt, ThermalConsts c, float coolingSlope, int solidConduction) {
+    private void dispatchThermalK(Shader k, float dt, ThermalConsts c, float coolingSlope) {
         requireInited();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Solid, solidSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Mask, maskSsbo);
@@ -1108,11 +1099,7 @@ public final class TherMapGpu implements Disposable {
         dispatchKernel(w);
     }
 
-    public void dispatchGradientK(Shader k, float dt) {
-        dispatchGradientK(k, dt, PRESSURE_GRAD_DEFAULT);
-    }
-
-    public void dispatchGradientK(Shader k, float dt, float gradP) {
+    public void dispatchGradientK(Shader k, float gradP) {
         requireInited();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.Mask, maskSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.VxIn, vxInSsbo);
@@ -1341,11 +1328,51 @@ public final class TherMapGpu implements Disposable {
         if (!world.inBounds(x, y)) {
             return;
         }
-        int idx = pos2index(x, y);
-        if (tempDirtyCount >= tempDirtyIdx.length) {
-            tempDirtyIdx = java.util.Arrays.copyOf(tempDirtyIdx, tempDirtyIdx.length * 2);
+        queueTempRun(pos2index(x, y), 1);
+    }
+
+    /** Ставит в очередь грязный отрезок индексами {@code [startIdx, startIdx+length)}. */
+    void queueTempRun(int startIdx, int length) {
+        float[] t = temps;
+        if (length <= 0 || startIdx < 0 || t == null || (long) startIdx + length > t.length) {
+            return;
         }
-        tempDirtyIdx[tempDirtyCount++] = idx;
+        if (tempDirtyCount >= tempDirtyRuns.length) {
+            tempDirtyRuns = java.util.Arrays.copyOf(tempDirtyRuns, tempDirtyRuns.length * 2);
+        }
+        tempDirtyRuns[tempDirtyCount++] = packTempRun(startIdx, length);
+    }
+
+    static long packTempRun(int startIdx, int length) {
+        return ((long) startIdx << 32) | (length & 0xFFFF_FFFFL);
+    }
+
+    /**
+     * Сортирует отрезки и сливает перекрывающиеся и стыкующиеся на месте.
+     *
+     * @return число слитых отрезков в {@code runs[0..returnValue)}
+     */
+    static int mergeTempRuns(long[] runs, int count) {
+        if (count <= 0) {
+            return 0;
+        }
+        java.util.Arrays.sort(runs, 0, count);
+        int write = 0;
+        long mergedStart = runs[0] >>> 32;
+        long mergedEnd = mergedStart + (runs[0] & 0xFFFF_FFFFL);
+        for (int i = 1; i < count; i++) {
+            long start = runs[i] >>> 32;
+            long end = start + (runs[i] & 0xFFFF_FFFFL);
+            if (start <= mergedEnd) {
+                mergedEnd = Math.max(mergedEnd, end);
+            } else {
+                runs[write++] = packTempRun((int) mergedStart, (int) (mergedEnd - mergedStart));
+                mergedStart = start;
+                mergedEnd = end;
+            }
+        }
+        runs[write++] = packTempRun((int) mergedStart, (int) (mergedEnd - mergedStart));
+        return write;
     }
 
     void queueSurfaceColumn(int x) {
@@ -1448,20 +1475,28 @@ public final class TherMapGpu implements Disposable {
             return;
         }
         tempDirtyCount = 0;
-        int[] idx = tempDirtyIdx;
-        java.util.Arrays.sort(idx, 0, count);
-        int uniq = 0;
-        for (int k = 0; k < count; k++) {
-            if (k == 0 || idx[k] != idx[k - 1]) {
-                idx[uniq++] = idx[k];
-            }
-        }
-
-        if (uniq > temps.length / 2) {
-            uploadTemps(temps);
+        float[] t = temps;
+        if (t == null) {
             return;
         }
-        uploadTempCells(idx, temps, uniq);
+        long[] runs = tempDirtyRuns;
+        int merged = mergeTempRuns(runs, count);
+
+        long dirtyCells = 0;
+        for (int i = 0; i < merged; i++) {
+            dirtyCells += runs[i] & 0xFFFF_FFFFL;
+        }
+        if (dirtyCells > t.length / 2) {
+            uploadTemps(t);
+            return;
+        }
+        for (int i = 0; i < merged; i++) {
+            long run = runs[i];
+            int startIdx = (int) (run >>> 32);
+            int len = (int) run;
+            MemorySegment.copy(t, startIdx, uploadFloatBuf, ValueLayout.JAVA_FLOAT, 0, len);
+            subFloatAt(tInSsbo, (long) startIdx * 4L, uploadFloatBuf.asSlice(0, (long) len * Float.BYTES));
+        }
     }
 
     private void uploadStaticData() {
@@ -1494,14 +1529,8 @@ public final class TherMapGpu implements Disposable {
         }
         long profTick = ScopeProfiler.begin();
         try {
-            // Harvest timer queries issued on previous ticks before reusing their slots.
-            long profPoll = ScopeProfiler.begin();
-            try {
-                GpuTimer.prepare();
-                GpuTimer.poll();
-            } finally {
-                ScopeProfiler.end("cpu.pollQueries", profPoll);
-            }
+            GpuTimer.prepare();
+            GpuTimer.poll();
 
             long prof;
             if (staticDirty) {
@@ -1575,7 +1604,7 @@ public final class TherMapGpu implements Disposable {
                                 USE_SOLAR_HEATING,
                                 SOLAR_FLUX,
                                 DISABLE_VELOCITY_DIFFUSION),
-                        COOLING_SLOPE, 1);
+                        COOLING_SLOPE);
             } finally {
                 GpuTimer.end();
                 ScopeProfiler.end("cpu.thermal", profThermal);
@@ -1607,6 +1636,14 @@ public final class TherMapGpu implements Disposable {
                     viewportSyncTick = -1;
                     densityStale = true;
                     tempDirtyCount = 0;
+                    // Full-readback не идёт через viewport-слоты: горячие чанки помечаем
+                    // из всего зеркала, иначе SOR-регион в этом режиме остаётся по
+                    // внешнему множеству и поднимающийся плюм вне bbox+halo не
+                    // проецируется (прямоугольная граница на рендерах).
+                    if (temps != null && WORLD_WIDTH > 0 && WORLD_HEIGHT > 0) {
+                        markHotViewportChunks(temps, 0, WORLD_WIDTH, 0, 0, w, h,
+                                SLEEP_TEMP_THRESHOLD, chunkShift, TemperatureMap::markChunkActive);
+                    }
                 } finally {
                     ScopeProfiler.end("cpu.fullReadback", profReadback);
                 }
@@ -1621,6 +1658,14 @@ public final class TherMapGpu implements Disposable {
             return true;
         } catch (Exception e) {
             log.error("", e);
+            // Часть диспатчей могла уже выполниться и поменять tIn/tOut/vxIn/vyIn местами.
+            // Перезаливать CPU-зеркало целиком безопасно, только если зеркало свежее
+            // (GPU_FULL_READBACK: каждый успешный тик скачивает temps/vx/vy в CPU).
+            // В обычном игровом режиме зеркало частичное (лишь viewport-регион temps),
+            // и такая перезаливка откатила бы здоровое GPU-состояние к устаревшему CPU.
+            if (GPU_FULL_READBACK) {
+                invalidate();
+            }
             return false;
         } finally {
             ScopeProfiler.end("cpu.gpuTick", profTick);
@@ -1637,8 +1682,27 @@ public final class TherMapGpu implements Disposable {
             GpuTimer.end();
             ScopeProfiler.end("cpu.prePressure", prof);
         }
-        int activeDiameter = estimateActiveDiameter();
+        int[] chunkBounds = activeChunkBounds();
+        int activeDiameter = chunkBounds == null ? 64
+                : Math.max((chunkBounds[2] - chunkBounds[0] + 1) << chunkShift,
+                           (chunkBounds[3] - chunkBounds[1] + 1) << chunkShift);
         int iterations = TemperatureMap.adaptiveIterations(Math.max(activeDiameter, 64));
+        // SOR — итеративный решатель: в CPU-режиме sorPass идёт только по активным
+        // чанкам. В GPU диспатчим те же активные чанки + halo, а не весь мир:
+        // halo >= 4 чанков (или 2 клеток на итерацию) накрывает распространение
+        // за решаемые итерации. Density/divergence вне региона по-прежнему
+        // обновляют prePressure на всём мире, а разрешимость при возврате области
+        // восстанавливается из сохранённого (затухающего) density.
+        int halo = Math.max((1 << chunkShift) * 4, iterations * 2);
+        int[] region = chunkBounds == null
+                ? new int[]{0, 0, w, h}
+                : resolveSorRegion(chunkBounds[0] << chunkShift, chunkBounds[1] << chunkShift,
+                        (chunkBounds[2] + 1) << chunkShift, (chunkBounds[3] + 1) << chunkShift,
+                        halo, w, h);
+        if (viewportSyncTick >= 0 && viewportSyncW > 0 && viewportSyncH > 0) {
+            region = unionSorRegion(region, viewportSyncX, viewportSyncY,
+                    viewportSyncW, viewportSyncH, w, h);
+        }
         prof = ScopeProfiler.begin();
         try {
             GpuTimer.begin("gpu.sor");
@@ -1649,15 +1713,19 @@ public final class TherMapGpu implements Disposable {
             sor.use();
             sor.setUniformInt(Uniforms.SorShader.u_worldWidth, w);
             sor.setUniformInt(Uniforms.SorShader.u_worldHeight, h);
+            sor.setUniformInt(Uniforms.SorShader.u_regionX, region[0]);
+            sor.setUniformInt(Uniforms.SorShader.u_regionY, region[1]);
+            sor.setUniformInt(Uniforms.SorShader.u_regionWidth, region[2]);
+            sor.setUniformInt(Uniforms.SorShader.u_regionHeight, region[3]);
             for (int iter = 0; iter < iterations; iter++) {
                 float omega = (iter == 0) ? FIRST_SOR_OMEGA : SOR_OMEGA;
                 sor.setUniformFloat(Uniforms.SorShader.u_omega, omega);
 
                 sor.setUniformInt(Uniforms.SorShader.u_offset, 0);
-                dispatchKernel(w);
+                dispatchKernel(region[2], region[3]);
 
                 sor.setUniformInt(Uniforms.SorShader.u_offset, 1);
-                dispatchKernel(w);
+                dispatchKernel(region[2], region[3]);
             }
         } finally {
             GpuTimer.end();
@@ -1666,7 +1734,7 @@ public final class TherMapGpu implements Disposable {
         prof = ScopeProfiler.begin();
         try {
             GpuTimer.begin("gpu.pressureGradient");
-            dispatchGradientK(pressureGradient, DT, PRESSURE_GRAD);
+            dispatchGradientK(pressureGradient, PRESSURE_GRAD);
         } finally {
             GpuTimer.end();
             ScopeProfiler.end("cpu.pressureGradient", prof);
@@ -1682,10 +1750,11 @@ public final class TherMapGpu implements Disposable {
         }
     }
 
-    private int estimateActiveDiameter() {
+    /** Границы активных чанков {minCx, minCy, maxCx, maxCy} или null, если активных нет. */
+    private int[] activeChunkBounds() {
         int chunkCount = activeChunkCount;
         if (chunkCount == 0) {
-            return 64;
+            return null;
         }
         int minCx = chunksX, maxCx = -1, minCy = chunksY, maxCy = -1;
         for (int i = 0; i < chunkCount; i++) {
@@ -1698,7 +1767,72 @@ public final class TherMapGpu implements Disposable {
             minCy = Math.min(minCy, cy);
             maxCy = Math.max(maxCy, cy);
         }
-        return Math.max((maxCx - minCx + 1) << chunkShift, (maxCy - minCy + 1) << chunkShift);
+        return new int[]{minCx, minCy, maxCx, maxCy};
+    }
+
+    /**
+     * SOR-регион {x, y, width, height}: активный прямоугольник в клетках
+     * {@code [blockMinX,blockMaxX) x [blockMinY,blockMaxY)}, расширенный на halo
+     * и обрезанный по миру. Max-координаты могут выходить за мир (последний чанк
+     * обрезан) — clamp ниже это учитывает.
+     */
+    static int[] resolveSorRegion(int blockMinX, int blockMinY, int blockMaxX, int blockMaxY,
+                                  int halo, int worldW, int worldH) {
+        if (worldW <= 0 || worldH <= 0) {
+            return new int[]{0, 0, 0, 0};
+        }
+        int x0 = Math.clamp(blockMinX - halo, 0, worldW);
+        int y0 = Math.clamp(blockMinY - halo, 0, worldH);
+        int x1 = Math.clamp(blockMaxX + halo, 0, worldW);
+        int y1 = Math.clamp(blockMaxY + halo, 0, worldH);
+        if (x0 >= x1 || y0 >= y1) {
+            return new int[]{0, 0, worldW, worldH};
+        }
+        return new int[]{x0, y0, x1 - x0, y1 - y0};
+    }
+
+    /** SOR-регион, расширенный прямоугольником видимой области (видимое дальнее поле тоже под проекцией). */
+    static int[] unionSorRegion(int[] region, int viewX, int viewY, int viewW, int viewH,
+                                int worldW, int worldH) {
+        int x0 = Math.min(region[0], Math.clamp(viewX, 0, worldW));
+        int y0 = Math.min(region[1], Math.clamp(viewY, 0, worldH));
+        int x1 = Math.max(region[0] + region[2], Math.clamp(viewX + viewW, 0, worldW));
+        int y1 = Math.max(region[1] + region[3], Math.clamp(viewY + viewH, 0, worldH));
+        if (x0 >= x1 || y0 >= y1) {
+            return region;
+        }
+        return new int[]{x0, y0, x1 - x0, y1 - y0};
+    }
+
+    /**
+     * Помечает чанки, содержащие клетки с |temp| &gt; threshold, в прочитанной области
+     * зеркала. Маркер вызывается не чаще раза на чанк при обходе по строкам.
+     *
+     * @return число вызовов маркера
+     */
+    static int markHotViewportChunks(float[] dst, int dstOffset, int dstStride,
+                                     int originX, int originY, int rw, int rh,
+                                     float threshold, int shift,
+                                     java.util.function.BiConsumer<Integer, Integer> marker) {
+        int marked = 0;
+        int lastCx = Integer.MIN_VALUE, lastCy = Integer.MIN_VALUE;
+        for (int r = 0; r < rh; r++) {
+            int cy = (originY + r) >> shift;
+            int rowOff = dstOffset + r * dstStride;
+            for (int c = 0; c < rw; c++) {
+                float v = dst[rowOff + c];
+                if (v > threshold || v < -threshold) {
+                    int cx = (originX + c) >> shift;
+                    if (cx != lastCx || cy != lastCy) {
+                        marker.accept(cx, cy);
+                        marked++;
+                        lastCx = cx;
+                        lastCy = cy;
+                    }
+                }
+            }
+        }
+        return marked;
     }
 
     void syncDensityIfStale() {

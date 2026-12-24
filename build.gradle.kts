@@ -345,7 +345,7 @@ tasks.test {
 
 tasks.register<JavaExec>("precisionBenchmark") {
     group = "verification"
-    description = "GPU benchmark: float vs precise float vs double arithmetic throughput"
+    description = "GPU/CPU benchmark: float vs precise float vs double vs cpu float arithmetic throughput"
     dependsOn(tasks.classes, tasks.named("compileToolsJava"))
     classpath = sourceSets["main"].runtimeClasspath + sourceSets["tools"].output
     mainClass = "core.tool.PrecisionBenchmark"
@@ -355,12 +355,13 @@ tasks.register<JavaExec>("precisionBenchmark") {
 
 tasks.register<JavaExec>("runTemperatureDebug") {
     group = "verification"
-    description = "Headless TemperatureMap debug visualization (1000x1000 world, 2000 ticks, every 3rd tick -> mp4)"
+    description = "TemperatureMap simulator (CPU by default, --gpu for GPU host): synthetic or real-world dump (--scenario real), mp4/PNG or realtime --window via -PdebugArgs"
     dependsOn(tasks.classes)
     classpath = sourceSets["main"].runtimeClasspath
     mainClass = "core.World.TemperatureMapDebug"
     workingDir = rootDir
     jvmArgs("--enable-native-access=ALL-UNNAMED")
+    providers.gradleProperty("debugHeap").orNull?.takeIf { it.isNotBlank() }?.let { jvmArgs("-Xmx$it") }
     val debugArgs = providers.gradleProperty("debugArgs").orNull
     if (!debugArgs.isNullOrBlank()) {
         args(debugArgs.trim().split(Regex("\\s+")))

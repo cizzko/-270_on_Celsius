@@ -10,6 +10,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.RecursiveAction;
 
 import static org.lwjgl.glfw.GLFW.*;
 import static org.lwjgl.opengl.GL46.*;
@@ -18,21 +20,26 @@ import static org.lwjgl.system.MemoryUtil.memCalloc;
 import static org.lwjgl.system.MemoryUtil.memFree;
 
 /**
- * Standalone GPU benchmark: arithmetic throughput of {@code float}, {@code precise float}
- * and {@code double} on one identical compute-shader workload.
+ * Standalone GPU/CPU benchmark: arithmetic throughput of {@code float}, {@code precise float},
+ * {@code double} and CPU {@code float} on one identical multiply-add workload.
  *
  * <p>Each variant runs the same kernel: {@link #CHAINS} independent multiply-add chains
  * over {@link #ITERATIONS} iterations. {@code precise} forbids FMA contraction and
  * reassociation, so the difference against plain {@code float} shows what precision
  * costs on this GPU. {@code double} shows the FP64 penalty (often 1/16..1/64 of FP32
- * on consumer cards, depending on the model).
+ * on consumer cards, depending on the model). {@code cpu float} runs the equivalent
+ * strict Java float recurrence on all available CPU cores; CPU and GPU GFLOP/s are per
+ * whole device, not per core/SM.
  *
- * <p>Timing uses {@code GL_TIME_ELAPSED} queries around the dispatches; each variant is
- * calibrated to ~40 ms per sample and sampled {@link #SAMPLES} times, interleaved (with a
- * rotating starting variant), so clock drift affects all variants equally. Reported
- * value is the median time of one dispatch, normalized to GFLOP/s assuming FMA = 2 flops.
+ * <p>Timing uses {@code GL_TIME_ELAPSED} queries around GPU dispatches and
+ * {@code System.nanoTime()} for the CPU variant; each variant is calibrated to ~40 ms
+ * per sample and sampled {@link #SAMPLES} times, interleaved (with a rotating starting
+ * variant), so clock drift affects all variants equally. Reported value is the median
+ * time of one dispatch, normalized to GFLOP/s assuming FMA = 2 flops.
  * The cost of {@code precise} is workload-specific: this kernel is a pure ALU chain, a
- * real shader also pays for memory traffic.
+ * real shader also pays for memory traffic. Depending on the driver/compiler,
+ * {@code precise} may be slower or even faster than plain {@code float} due to
+ * scheduling/codegen differences, so the sign of the difference is driver-specific.
  *
  * <p>Run: {@code ./gradlew precisionBenchmark}
  */
@@ -56,14 +63,16 @@ public final class PrecisionBenchmark {
         final String label;
         final String type;
         final boolean precise;
-        int program;
+        final boolean cpu;
+        int program = -1;
         int repeats;
         final double[] samples = new double[SAMPLES];
 
-        Variant(String label, String type, boolean precise) {
+        Variant(String label, String type, boolean precise, boolean cpu) {
             this.label = label;
             this.type = type;
             this.precise = precise;
+            this.cpu = cpu;
         }
 
         double median() {
@@ -110,12 +119,16 @@ public final class PrecisionBenchmark {
     }
 
     private static void run() {
-        System.out.println("== GPU precision benchmark ==");
+        System.out.println("== GPU/CPU precision benchmark ==");
         System.out.printf("Renderer : %s%n", glGetString(GL_RENDERER));
         System.out.printf("Vendor   : %s%n", glGetString(GL_VENDOR));
         System.out.printf("Version  : %s%n", glGetString(GL_VERSION));
+        int cpuThreads = Runtime.getRuntime().availableProcessors();
+        ForkJoinPool cpuPool = new ForkJoinPool(cpuThreads);
+        float[] cpuOut = new float[INVOCATIONS];
         System.out.printf("Workload : %d invocations x %d iterations x %d mul+add chains%n",
                 INVOCATIONS, ITERATIONS, CHAINS);
+        System.out.printf("CPU      : %d thread(s) for cpu float%n", cpuThreads);
 
         List<Variant> variants = new ArrayList<>();
         int ssbo = -1;
@@ -132,9 +145,14 @@ public final class PrecisionBenchmark {
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
 
             for (Variant variant : List.of(
-                    new Variant("float", "float", false),
-                    new Variant("precise float", "float", true),
-                    new Variant("double", "double", false))) {
+                    new Variant("float", "float", false, false),
+                    new Variant("precise float", "float", true, false),
+                    new Variant("double", "double", false, false),
+                    new Variant("cpu float", "float", true, true))) {
+                if (variant.cpu) {
+                    variants.add(variant);
+                    continue;
+                }
                 try {
                     variant.program = buildProgram(variant);
                     variants.add(variant);
@@ -147,21 +165,22 @@ public final class PrecisionBenchmark {
             }
 
             for (Variant variant : variants) {
-                verifyVariant(variant, ssbo);
+                verifyVariant(variant, ssbo, cpuPool, cpuOut);
             }
 
             query = glGenQueries();
 
-            // Warm up clocks (and driver caches) with the exact measured workload.
-            for (Variant variant : variants) {
+            // Warm up CPU first, then GPU variants, so GPU clocks are hot before calibration.
+            for (int i = variants.size() - 1; i >= 0; i--) {
+                Variant variant = variants.get(i);
                 long warmupDeadline = System.nanoTime() + WARMUP_NS;
                 do {
-                    measure(variant.program, 1, query);
+                    measure(variant, 1, query, cpuPool, cpuOut);
                 } while (System.nanoTime() < warmupDeadline);
             }
 
             for (Variant variant : variants) {
-                long single = measure(variant.program, 1, query);
+                long single = measure(variant, 1, query, cpuPool, cpuOut);
                 variant.repeats = Math.max(1, Math.min(MAX_REPEATS,
                         (int) Math.round((double) TARGET_SAMPLE_NS / Math.max(1L, single))));
                 System.out.printf(Locale.ROOT, "calibrate %-14s 1 dispatch = %8.3f ms -> %d dispatch(es)/sample%n",
@@ -172,18 +191,21 @@ public final class PrecisionBenchmark {
                 // Rotate the starting variant so any within-round clock drift is spread evenly.
                 for (int k = 0; k < variants.size(); k++) {
                     Variant variant = variants.get((sample + k) % variants.size());
-                    long total = measure(variant.program, variant.repeats, query);
+                    long total = measure(variant, variant.repeats, query, cpuPool, cpuOut);
                     variant.samples[sample] = (double) total / variant.repeats;
                 }
             }
 
             printReport(variants);
         } finally {
+            cpuPool.shutdownNow();
             if (query != -1) {
                 glDeleteQueries(query);
             }
             for (Variant variant : variants) {
-                glDeleteProgram(variant.program);
+                if (variant.program != -1) {
+                    glDeleteProgram(variant.program);
+                }
             }
             if (ssbo != -1) {
                 glDeleteBuffers(ssbo);
@@ -213,14 +235,27 @@ public final class PrecisionBenchmark {
         }
         System.out.println();
         System.out.printf("vs %s > 1 means slower; GFLOP/s assumes FMA = 2 flops.%n", reference.label);
+        System.out.println("cpu float is strict Java float (no FMA), matching precise float semantics; GFLOP/s is per whole device/all CPU threads.");
     }
 
     /**
      * Runs the kernel once and checks the first result against a CPU recurrence, so a
      * miscompiled or eliminated kernel cannot silently produce timings.
      */
-    private static void verifyVariant(Variant variant, int ssbo) {
+    private static void verifyVariant(Variant variant, int ssbo, ForkJoinPool cpuPool, float[] cpuOut) {
         double expected = cpuReference();
+        if (variant.cpu) {
+            cpuPool.invoke(new CpuFloatTask(0, INVOCATIONS, cpuOut));
+            double value = cpuOut[0];
+            double relativeError = Math.abs(value - expected) / expected;
+            if (!Double.isFinite(value) || relativeError > 0.01) {
+                throw new IllegalStateException("Variant '" + variant.label + "' produced "
+                        + value + ", expected ~" + expected + " (relative error " + relativeError + ")");
+            }
+            System.out.printf(Locale.ROOT, "verify   %-14s result = %.6f (double ref %.6f, rel err %.1e)%n",
+                    variant.label, value, expected, relativeError);
+            return;
+        }
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // Poison the checked element: a kernel that writes nothing must not pass
@@ -248,7 +283,7 @@ public final class PrecisionBenchmark {
             throw new IllegalStateException("Variant '" + variant.label + "' produced "
                     + value + ", expected ~" + expected + " (relative error " + relativeError + ")");
         }
-        System.out.printf(Locale.ROOT, "verify   %-14s result = %.6f (cpu %.6f, rel err %.1e)%n",
+        System.out.printf(Locale.ROOT, "verify   %-14s result = %.6f (double ref %.6f, rel err %.1e)%n",
                 variant.label, value, expected, relativeError);
     }
 
@@ -265,8 +300,16 @@ public final class PrecisionBenchmark {
         return sum;
     }
 
-    private static long measure(int program, int repeats, int query) {
-        glUseProgram(program);
+    private static long measure(Variant variant, int repeats, int query,
+                                ForkJoinPool cpuPool, float[] cpuOut) {
+        if (variant.cpu) {
+            long start = System.nanoTime();
+            for (int i = 0; i < repeats; i++) {
+                cpuPool.invoke(new CpuFloatTask(0, INVOCATIONS, cpuOut));
+            }
+            return System.nanoTime() - start;
+        }
+        glUseProgram(variant.program);
         glBeginQuery(GL_TIME_ELAPSED, query);
         for (int i = 0; i < repeats; i++) {
             glDispatchCompute(GROUPS, 1, 1);
@@ -276,6 +319,57 @@ public final class PrecisionBenchmark {
         }
         glEndQuery(GL_TIME_ELAPSED);
         return glGetQueryObjectui64(query, GL_QUERY_RESULT);
+    }
+
+    private static final class CpuFloatTask extends RecursiveAction {
+        private static final int GRANULARITY = 256;
+        private final int from;
+        private final int to;
+        private final float[] out;
+
+        CpuFloatTask(int from, int to, float[] out) {
+            this.from = from;
+            this.to = to;
+            this.out = out;
+        }
+
+        @Override
+        protected void compute() {
+            if (to - from > GRANULARITY) {
+                int mid = (from + to) >>> 1;
+                invokeAll(new CpuFloatTask(from, mid, out), new CpuFloatTask(mid, to, out));
+                return;
+            }
+            computeRange();
+        }
+
+        private void computeRange() {
+            float mul = (float) MUL_VALUE;
+            float add = (float) ADD_VALUE;
+            float seedScale = 1e-3f;
+            for (int idx = from; idx < to; idx++) {
+                float seed = (idx & 1023) * seedScale;
+                float a0 = seed + 0.1f;
+                float a1 = seed + 0.2f;
+                float a2 = seed + 0.3f;
+                float a3 = seed + 0.4f;
+                float a4 = seed + 0.5f;
+                float a5 = seed + 0.6f;
+                float a6 = seed + 0.7f;
+                float a7 = seed + 0.8f;
+                for (int i = 0; i < ITERATIONS; i++) {
+                    a0 = a0 * mul + add;
+                    a1 = a1 * mul + add;
+                    a2 = a2 * mul + add;
+                    a3 = a3 * mul + add;
+                    a4 = a4 * mul + add;
+                    a5 = a5 * mul + add;
+                    a6 = a6 * mul + add;
+                    a7 = a7 * mul + add;
+                }
+                out[idx] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+            }
+        }
     }
 
     private static int buildProgram(Variant variant) {

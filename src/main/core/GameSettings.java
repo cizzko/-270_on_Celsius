@@ -1,5 +1,6 @@
 package core;
 
+import core.World.TemperatureMap;
 import core.util.Config;
 
 import java.io.IOException;
@@ -16,14 +17,16 @@ public final class GameSettings {
     public static final String DEFAULT_LANGUAGE       = "en";
 
     public enum EffectsQuality {
-        LOW(0.5f),
-        MEDIUM(0.75f),
-        HIGH(1f);
+        LOW(0.5f, TemperatureMap.HAZE_MODE_MEDIUM),
+        MEDIUM(0.75f, TemperatureMap.HAZE_MODE_MEDIUM),
+        HIGH(1f, TemperatureMap.HAZE_MODE_HIGH);
 
         public final float hazeScale;
+        public final int hazeMode;
 
-        EffectsQuality(float hazeScale) {
+        EffectsQuality(float hazeScale, int hazeMode) {
             this.hazeScale = hazeScale;
+            this.hazeMode = hazeMode;
         }
     }
 

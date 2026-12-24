@@ -35,13 +35,13 @@ void main() {
     int idxD = (yy - 1) * w + wx;
     int idxU = (yy + 1) * w + wx;
 
-    precise float pL = maskAt(idxL) ? p[idx] : p[idxL];
-    precise float pR = maskAt(idxR) ? p[idx] : p[idxR];
-    precise float pD = (yy - 1 < 0) ? p[idx] : (maskAt(idxD) ? p[idx] : p[idxD]);
-    precise float pU = (yy + 1 >= h) ? 0.0 : (maskAt(idxU) ? p[idx] : p[idxU]);
+    float pL = maskAt(idxL) ? p[idx] : p[idxL];
+    float pR = maskAt(idxR) ? p[idx] : p[idxR];
+    float pD = (yy - 1 < 0) ? p[idx] : (maskAt(idxD) ? p[idx] : p[idxD]);
+    float pU = (yy + 1 >= h) ? 0.0 : (maskAt(idxU) ? p[idx] : p[idxU]);
 
-    precise float nvx = fma(-u_gradP, pR - pL, vxIn[idx]);
-    precise float nvy = fma(-u_gradP, pU - pD, vyIn[idx]);
+    float nvx = fma(-u_gradP, pR - pL, vxIn[idx]);
+    float nvy = fma(-u_gradP, pU - pD, vyIn[idx]);
     vxOut[idx] = nvx;
     vyOut[idx] = nvy;
 

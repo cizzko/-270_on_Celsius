@@ -43,21 +43,21 @@ void main() {
     int idxD = (yy - 1) * w + wx;
     int idxU = (yy + 1) * w + wx;
 
-    precise float vxL = maskAt(idxL) ? 0.0 : vxIn[idxL];
-    precise float vxR = maskAt(idxR) ? 0.0 : vxIn[idxR];
-    precise float vyD = (yy - 1 < 0 || maskAt(idxD)) ? 0.0 : vyIn[idxD];
-    precise float vyU = (yy + 1 >= h || maskAt(idxU)) ? 0.0 : vyIn[idxU];
-    precise float dVx = vxR - vxL;
-    precise float dVy = vyU - vyD;
+    float vxL = maskAt(idxL) ? 0.0 : vxIn[idxL];
+    float vxR = maskAt(idxR) ? 0.0 : vxIn[idxR];
+    float vyD = (yy - 1 < 0 || maskAt(idxD)) ? 0.0 : vyIn[idxD];
+    float vyU = (yy + 1 >= h || maskAt(idxU)) ? 0.0 : vyIn[idxU];
+    float dVx = vxR - vxL;
+    float dVy = vyU - vyD;
 
-    precise float divNumerator = -0.5 * u_pressureK;
-    precise float divergenceScale = float(double(divNumerator) / double(u_dt));
-    precise float divVal = (divergenceScale * 1.0) * (dVx + dVy);
+    float divNumerator = -0.5 * u_pressureK;
+    float divergenceScale = divNumerator / u_dt;
+    float divVal = (divergenceScale * 1.0) * (dVx + dVy);
 
     if (u_thermalExpansion != 0.0) {
         int sy = surfaceYAt(wx);
         if (yy < sy) {
-            precise float delta = (t[idx] - u_refTemp) / max(u_tempScale, 1.0);
+            float delta = (t[idx] - u_refTemp) / max(u_tempScale, 1.0);
             divVal += (1.0 * u_thermalExpansion) * u_tempScale * tanh(delta);
         }
     }
