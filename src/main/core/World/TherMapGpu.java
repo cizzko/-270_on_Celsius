@@ -161,7 +161,7 @@ public final class TherMapGpu implements Disposable {
     private MemorySegment uploadFloatBuf;
     private MemorySegment uploadIntBuf;
 
-    Shader thermalBuoyancy, prePressure, sor, pressureGradient, advection, hazeEma, hazeMedium;
+    Shader thermalBuoyancy, prePressure, sor, pressureGradient, advection, hazeEma, hazeMedium, copyBuffers;
     private final ArrayList<Shader> kernels = new ArrayList<>();
 
     // GPU-state, ранее живший в TemperatureMap: очередь точечных обновлений
@@ -269,6 +269,7 @@ public final class TherMapGpu implements Disposable {
         sor = loadKernel("sor");
         pressureGradient = loadKernel("pressureGradient");
         advection = loadKernel("advection");
+        copyBuffers = loadKernel("copyBuffers");
         // TODO может грузить конкретный шейдер в зависимости от режима?
         //  Тогда нужно позаботиться о том, чтобы после смены настройки подгружался/отгружался ненужный шейдер
         hazeEma = loadKernel("hazeEma");
@@ -925,16 +926,6 @@ public final class TherMapGpu implements Disposable {
         vyOutSsbo = y;
     }
 
-    public void swapVxVy() {
-        requireInited();
-        int x = vxInSsbo;
-        vxInSsbo = vxOutSsbo;
-        vxOutSsbo = x;
-        int y = vyInSsbo;
-        vyInSsbo = vyOutSsbo;
-        vyOutSsbo = y;
-    }
-
     public int solidSsbo() {
         return solidSsbo;
     }
@@ -983,7 +974,7 @@ public final class TherMapGpu implements Disposable {
         }
     }
 
-    private void dispatchThermalK(Shader k, float dt, ThermalConsts c, float coolingSlope) {
+    private void dispatchThermalK(Shader k, float dt, ThermalConsts c, float coolingSlope, int[] region) {
         requireInited();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Solid, solidSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.ThermalBuoyancyShader.Mask, maskSsbo);
@@ -1023,7 +1014,11 @@ public final class TherMapGpu implements Disposable {
         k.setUniformBool(Uniforms.ThermalBuoyancyShader.u_noVelDiffusion, c.noVelDiffusion());
         k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_worldWidth, w);
         k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_worldHeight, h);
-        dispatchKernel(w);
+        k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_regionX, region[0]);
+        k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_regionY, region[1]);
+        k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_regionWidth, region[2]);
+        k.setUniformInt(Uniforms.ThermalBuoyancyShader.u_regionHeight, region[3]);
+        dispatchKernel(region[2], region[3]);
     }
 
     public void dispatchHazeEma(Shader k, float alpha, float clampVar, float holdSigma, int holdTicks) {
@@ -1076,7 +1071,7 @@ public final class TherMapGpu implements Disposable {
         dispatchKernel(region.pairs(), region.height());
     }
 
-    public void dispatchPrePressureK(Shader k, PressureConsts c) {
+    public void dispatchPrePressureK(Shader k, PressureConsts c, int[] region) {
         requireInited();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PrePressureShader.BoundaryMask, maskSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PrePressureShader.VxIn, vxInSsbo);
@@ -1096,25 +1091,34 @@ public final class TherMapGpu implements Disposable {
         k.setUniformFloat(Uniforms.PrePressureShader.u_pressureSleep, c.pressureSleep());
         k.setUniformInt(Uniforms.PrePressureShader.u_worldWidth, w);
         k.setUniformInt(Uniforms.PrePressureShader.u_worldHeight, h);
-        dispatchKernel(w);
+        k.setUniformInt(Uniforms.PrePressureShader.u_regionX, region[0]);
+        k.setUniformInt(Uniforms.PrePressureShader.u_regionY, region[1]);
+        k.setUniformInt(Uniforms.PrePressureShader.u_regionWidth, region[2]);
+        k.setUniformInt(Uniforms.PrePressureShader.u_regionHeight, region[3]);
+        dispatchKernel(region[2], region[3]);
     }
 
-    public void dispatchGradientK(Shader k, float gradP) {
+    public void dispatchGradientK(Shader k, float gradP, int[] region) {
         requireInited();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.Mask, maskSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.VxIn, vxInSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.VyIn, vyInSsbo);
+        // In-place: шейдер читает только свою скорость и соседей по давлению,
+        // поэтому ping-pong не нужен — а с ним региональный диспатч не требует
+        // identity-copy вне региона, и маски не получают stale из чужого буфера.
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.Vx, vxInSsbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.Vy, vyInSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.P, densitySsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.VxOut, vxOutSsbo);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.VyOut, vyOutSsbo);
         k.use();
         k.setUniformFloat(Uniforms.PressureGradientShader.u_gradP, gradP);
         k.setUniformInt(Uniforms.PressureGradientShader.u_worldWidth, w);
         k.setUniformInt(Uniforms.PressureGradientShader.u_worldHeight, h);
-        dispatchKernel(w);
+        k.setUniformInt(Uniforms.PressureGradientShader.u_regionX, region[0]);
+        k.setUniformInt(Uniforms.PressureGradientShader.u_regionY, region[1]);
+        k.setUniformInt(Uniforms.PressureGradientShader.u_regionWidth, region[2]);
+        k.setUniformInt(Uniforms.PressureGradientShader.u_regionHeight, region[3]);
+        dispatchKernel(region[2], region[3]);
     }
 
-    public void dispatchAdvectionK(Shader k, float dt) {
+    public void dispatchAdvectionK(Shader k, float dt, int[] region) {
         requireInited();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.AdvectionShader.Solid, solidSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.AdvectionShader.Mask, maskSsbo);
@@ -1128,7 +1132,58 @@ public final class TherMapGpu implements Disposable {
         k.setUniformFloat(Uniforms.AdvectionShader.u_dt, dt);
         k.setUniformInt(Uniforms.AdvectionShader.u_worldWidth, w);
         k.setUniformInt(Uniforms.AdvectionShader.u_worldHeight, h);
-        dispatchKernel(w);
+        k.setUniformInt(Uniforms.AdvectionShader.u_regionX, region[0]);
+        k.setUniformInt(Uniforms.AdvectionShader.u_regionY, region[1]);
+        k.setUniformInt(Uniforms.AdvectionShader.u_regionWidth, region[2]);
+        k.setUniformInt(Uniforms.AdvectionShader.u_regionHeight, region[3]);
+        dispatchKernel(region[2], region[3]);
+    }
+
+    /**
+     * Identity-copy in-&gt;out по дополнению региона: ping-pong проходы (thermal,
+     * advection) диспатчатся только по региону, вне его out-буферы обязаны
+     * получить входные значения (семантика неактивных чанков в CPU — заморозка).
+     */
+    private void copyOutsideRegion(int[] region) {
+        int[][] rects = complementRects(region, w, h);
+        if (rects.length == 0) {
+            return;
+        }
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.CopyBuffersShader.TIn, tInSsbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.CopyBuffersShader.TOut, tOutSsbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.CopyBuffersShader.VxIn, vxInSsbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.CopyBuffersShader.VxOut, vxOutSsbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.CopyBuffersShader.VyIn, vyInSsbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.CopyBuffersShader.VyOut, vyOutSsbo);
+        copyBuffers.use();
+        copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_worldWidth, w);
+        copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_worldHeight, h);
+        for (int[] rect : rects) {
+            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyX, rect[0]);
+            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyY, rect[1]);
+            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyWidth, rect[2]);
+            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyHeight, rect[3]);
+            dispatchKernel(rect[2], rect[3]);
+        }
+    }
+
+    /** Прямоугольники дополнения региона в мире: верхняя/нижняя полосы на всю ширину + левый/правый между ними. */
+    static int[][] complementRects(int[] region, int worldW, int worldH) {
+        int x = region[0], y = region[1], rw = region[2], rh = region[3];
+        java.util.List<int[]> rects = new java.util.ArrayList<>(4);
+        if (y > 0) {
+            rects.add(new int[]{0, 0, worldW, y});
+        }
+        if (y + rh < worldH) {
+            rects.add(new int[]{0, y + rh, worldW, worldH - (y + rh)});
+        }
+        if (x > 0) {
+            rects.add(new int[]{0, y, x, rh});
+        }
+        if (x + rw < worldW) {
+            rects.add(new int[]{x + rw, y, worldW - (x + rw), rh});
+        }
+        return rects.toArray(new int[0][]);
     }
 
     void dispatchKernel(int width, int height) {
@@ -1587,6 +1642,8 @@ public final class TherMapGpu implements Disposable {
                 }
             }
 
+            ActiveRegion activeRegion = computeActiveRegion();
+
             long profThermal = ScopeProfiler.begin();
             try {
                 GpuTimer.begin("gpu.thermal");
@@ -1604,7 +1661,9 @@ public final class TherMapGpu implements Disposable {
                                 USE_SOLAR_HEATING,
                                 SOLAR_FLUX,
                                 DISABLE_VELOCITY_DIFFUSION),
-                        COOLING_SLOPE);
+                        COOLING_SLOPE, activeRegion.bounds());
+                // Синхронизирует оба ping-pong буфера вне региона сразу для thermal и advection.
+                copyOutsideRegion(activeRegion.bounds());
             } finally {
                 GpuTimer.end();
                 ScopeProfiler.end("cpu.thermal", profThermal);
@@ -1612,7 +1671,7 @@ public final class TherMapGpu implements Disposable {
 
             swap();
 
-            runGpuPressureAndAdvection();
+            runGpuPressureAndAdvection(activeRegion.bounds(), activeRegion.iterations());
 
             swap();
 
@@ -1672,27 +1731,23 @@ public final class TherMapGpu implements Disposable {
         }
     }
 
-    private void runGpuPressureAndAdvection() {
-        PressureConsts pc = PressureConsts.current();
-        long prof = ScopeProfiler.begin();
-        try {
-            GpuTimer.begin("gpu.prePressure");
-            dispatchPrePressureK(prePressure, pc);
-        } finally {
-            GpuTimer.end();
-            ScopeProfiler.end("cpu.prePressure", prof);
-        }
+    private record ActiveRegion(int[] bounds, int iterations) {}
+
+    /**
+     * Единый регион диспатча на тик: bbox активных чанков + halo, объединённый
+     * с прямоугольником видимой области (как в CPU, где все стадии идут только
+     * по активным чанкам). Нет активных чанков — весь мир. Вне региона всё
+     * заморожено: density/divergence не затухают, ping-pong буферы получают
+     * identity-copy — как неактивные чанки в CPU.
+     */
+    private ActiveRegion computeActiveRegion() {
         int[] chunkBounds = activeChunkBounds();
         int activeDiameter = chunkBounds == null ? 64
                 : Math.max((chunkBounds[2] - chunkBounds[0] + 1) << chunkShift,
                            (chunkBounds[3] - chunkBounds[1] + 1) << chunkShift);
         int iterations = TemperatureMap.adaptiveIterations(Math.max(activeDiameter, 64));
-        // SOR — итеративный решатель: в CPU-режиме sorPass идёт только по активным
-        // чанкам. В GPU диспатчим те же активные чанки + halo, а не весь мир:
-        // halo >= 4 чанков (или 2 клеток на итерацию) накрывает распространение
-        // за решаемые итерации. Density/divergence вне региона по-прежнему
-        // обновляют prePressure на всём мире, а разрешимость при возврате области
-        // восстанавливается из сохранённого (затухающего) density.
+        // halo >= 4 чанков (или 2 клеток на итерацию SOR) накрывает распространение
+        // за решаемые итерации и миграционный фронт при движении камеры/плюма.
         int halo = Math.max((1 << chunkShift) * 4, iterations * 2);
         int[] region = chunkBounds == null
                 ? new int[]{0, 0, w, h}
@@ -1702,6 +1757,19 @@ public final class TherMapGpu implements Disposable {
         if (viewportSyncTick >= 0 && viewportSyncW > 0 && viewportSyncH > 0) {
             region = unionSorRegion(region, viewportSyncX, viewportSyncY,
                     viewportSyncW, viewportSyncH, w, h);
+        }
+        return new ActiveRegion(region, iterations);
+    }
+
+    private void runGpuPressureAndAdvection(int[] region, int iterations) {
+        PressureConsts pc = PressureConsts.current();
+        long prof = ScopeProfiler.begin();
+        try {
+            GpuTimer.begin("gpu.prePressure");
+            dispatchPrePressureK(prePressure, pc, region);
+        } finally {
+            GpuTimer.end();
+            ScopeProfiler.end("cpu.prePressure", prof);
         }
         prof = ScopeProfiler.begin();
         try {
@@ -1734,16 +1802,15 @@ public final class TherMapGpu implements Disposable {
         prof = ScopeProfiler.begin();
         try {
             GpuTimer.begin("gpu.pressureGradient");
-            dispatchGradientK(pressureGradient, PRESSURE_GRAD);
+            dispatchGradientK(pressureGradient, PRESSURE_GRAD, region);
         } finally {
             GpuTimer.end();
             ScopeProfiler.end("cpu.pressureGradient", prof);
         }
-        swapVxVy();
         prof = ScopeProfiler.begin();
         try {
             GpuTimer.begin("gpu.advection");
-            dispatchAdvectionK(advection, DT);
+            dispatchAdvectionK(advection, DT, region);
         } finally {
             GpuTimer.end();
             ScopeProfiler.end("cpu.advection", prof);
@@ -1969,7 +2036,7 @@ public final class TherMapGpu implements Disposable {
             kernels.clear();
             inited = false;
             resident = false;
-            thermalBuoyancy = prePressure = sor = pressureGradient = advection = hazeEma = hazeMedium = null;
+            thermalBuoyancy = prePressure = sor = pressureGradient = advection = hazeEma = hazeMedium = copyBuffers = null;
         }
     }
 

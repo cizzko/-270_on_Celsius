@@ -12,6 +12,7 @@ layout(std430, binding = 6) readonly buffer SurfacesY { uint surfaceYWords[]; };
 uniform float u_pressureDecay, u_pressureK, u_dt;
 uniform float u_thermalExpansion, u_refTemp, u_tempScale, u_densityK, u_pressureSleep;
 uniform int u_worldWidth, u_worldHeight;
+uniform int u_regionX, u_regionY, u_regionWidth, u_regionHeight;
 
 bool maskAt(int idx) {
     return ((maskBits[idx >> 5] >> uint(idx & 31)) & 1u) != 0u;
@@ -22,8 +23,11 @@ int surfaceYAt(int x) {
 }
 
 void main() {
-    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    uint x = gl_GlobalInvocationID.x + uint(u_regionX), y = gl_GlobalInvocationID.y + uint(u_regionY);
     if (x >= u_worldWidth || y >= u_worldHeight) {
+        return;
+    }
+    if (int(x) >= u_regionX + u_regionWidth || int(y) >= u_regionY + u_regionHeight) {
         return;
     }
     if (y < 1u || y > uint(u_worldHeight - 2)) {

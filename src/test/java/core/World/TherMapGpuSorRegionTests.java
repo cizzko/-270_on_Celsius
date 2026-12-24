@@ -76,6 +76,25 @@ final class TherMapGpuSorRegionTests {
     }
 
     @Test
+    void complementRectsCoverOutsideRegionWithoutOverlap() {
+        // регион во всю ширину по высоте 100..200 в мире 1000x800 (y — снизу вверх по клеткам)
+        int[][] rects = TherMapGpu.complementRects(new int[]{100, 100, 800, 100}, 1000, 800);
+        assertEquals(4, rects.length);
+        assertArrayEquals(new int[]{0, 0, 1000, 100}, rects[0]);       // низ
+        assertArrayEquals(new int[]{0, 200, 1000, 600}, rects[1]);     // верх
+        assertArrayEquals(new int[]{0, 100, 100, 100}, rects[2]);      // левый средний
+        assertArrayEquals(new int[]{900, 100, 100, 100}, rects[3]);    // правый средний
+
+        // регион во весь мир — дополнение пусто
+        assertEquals(0, TherMapGpu.complementRects(new int[]{0, 0, 1000, 800}, 1000, 800).length);
+        // регион в левом нижнем углу — только верхняя полоса и правая средняя
+        int[][] corner = TherMapGpu.complementRects(new int[]{0, 0, 200, 200}, 1000, 800);
+        assertEquals(2, corner.length);
+        assertArrayEquals(new int[]{0, 200, 1000, 600}, corner[0]);
+        assertArrayEquals(new int[]{200, 0, 800, 200}, corner[1]);
+    }
+
+    @Test
     void zeroHaloPassesBoundsThroughAndEmptyFallsBackToFullWorld() {
         assertArrayEquals(new int[]{320, 320, 320, 320},
                 TherMapGpu.resolveSorRegion(320, 320, 640, 640, 0, 2400, 2400));

@@ -12,6 +12,7 @@ layout(std430, binding = 7) buffer VyOut { float vyOut[]; };
 
 uniform float u_dt;
 uniform int u_worldWidth, u_worldHeight;
+uniform int u_regionX, u_regionY, u_regionWidth, u_regionHeight;
 
 bool solidAt(int idx) {
     return ((solidBits[idx >> 5] >> uint(idx & 31)) & 1u) != 0u;
@@ -77,8 +78,11 @@ float sampleField(int which, int idx, int x, int y,
 }
 
 void main() {
-    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    uint x = gl_GlobalInvocationID.x + uint(u_regionX), y = gl_GlobalInvocationID.y + uint(u_regionY);
     if (x >= u_worldWidth || y >= u_worldHeight) {
+        return;
+    }
+    if (int(x) >= u_regionX + u_regionWidth || int(y) >= u_regionY + u_regionHeight) {
         return;
     }
     int w = u_worldWidth, h = u_worldHeight;
