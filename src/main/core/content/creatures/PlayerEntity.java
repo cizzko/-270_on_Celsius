@@ -280,10 +280,6 @@ public class PlayerEntity
             return;
         }
 
-        // if (!isMoved()) {
-        //     return;
-        // }
-
         if (smoothedCamera) {
             float base = 0.08f * Math.max(1, velocity.len() / 4f);
             base = Math.min(1f, base);

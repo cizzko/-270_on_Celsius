@@ -77,21 +77,29 @@ final class TherMapGpuSorRegionTests {
 
     @Test
     void complementRectsCoverOutsideRegionWithoutOverlap() {
-        // регион во всю ширину по высоте 100..200 в мире 1000x800 (y — снизу вверх по клеткам)
-        int[][] rects = TherMapGpu.complementRects(new int[]{100, 100, 800, 100}, 1000, 800);
-        assertEquals(4, rects.length);
-        assertArrayEquals(new int[]{0, 0, 1000, 100}, rects[0]);       // низ
-        assertArrayEquals(new int[]{0, 200, 1000, 600}, rects[1]);     // верх
-        assertArrayEquals(new int[]{0, 100, 100, 100}, rects[2]);      // левый средний
-        assertArrayEquals(new int[]{900, 100, 100, 100}, rects[3]);    // правый средний
+        // регион 100..900 x 100..200 в мире 1000x800, упаковано в long[] (4x uint16)
+        long[] rects = new long[4];
+        int n = TherMapGpu.fillComplementRects(rects, new int[]{100, 100, 800, 100}, 1000, 800);
+        assertEquals(4, n);
+        assertEquals(TherMapGpu.packRect(0, 0, 1000, 100), rects[0]);       // низ
+        assertEquals(TherMapGpu.packRect(0, 200, 1000, 600), rects[1]);     // верх
+        assertEquals(TherMapGpu.packRect(0, 100, 100, 100), rects[2]);      // левый средний
+        assertEquals(TherMapGpu.packRect(900, 100, 100, 100), rects[3]);    // правый средний
 
         // регион во весь мир — дополнение пусто
-        assertEquals(0, TherMapGpu.complementRects(new int[]{0, 0, 1000, 800}, 1000, 800).length);
+        assertEquals(0, TherMapGpu.fillComplementRects(rects, new int[]{0, 0, 1000, 800}, 1000, 800));
         // регион в левом нижнем углу — только верхняя полоса и правая средняя
-        int[][] corner = TherMapGpu.complementRects(new int[]{0, 0, 200, 200}, 1000, 800);
-        assertEquals(2, corner.length);
-        assertArrayEquals(new int[]{0, 200, 1000, 600}, corner[0]);
-        assertArrayEquals(new int[]{200, 0, 800, 200}, corner[1]);
+        int cornerN = TherMapGpu.fillComplementRects(rects, new int[]{0, 0, 200, 200}, 1000, 800);
+        assertEquals(2, cornerN);
+        assertEquals(TherMapGpu.packRect(0, 200, 1000, 600), rects[0]);
+        assertEquals(TherMapGpu.packRect(200, 0, 800, 200), rects[1]);
+
+        // packRect: поля не перетекают друг в друга на максимальных мировых координатах
+        long packed = TherMapGpu.packRect(30000, 29999, 30000, 1);
+        assertEquals(30000, (int) packed & 0xFFFF);
+        assertEquals(29999, (int) (packed >>> 16) & 0xFFFF);
+        assertEquals(30000, (int) (packed >>> 32) & 0xFFFF);
+        assertEquals(1, (int) (packed >>> 48) & 0xFFFF);
     }
 
     @Test

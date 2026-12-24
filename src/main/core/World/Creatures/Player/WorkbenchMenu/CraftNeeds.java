@@ -1,12 +1,11 @@
 package core.World.Creatures.Player.WorkbenchMenu;
 
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashSet;
-import java.util.Map;
 import java.util.Set;
 
-import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import it.unimi.dsi.fastutil.shorts.Short2IntOpenHashMap;
+import it.unimi.dsi.fastutil.shorts.ShortLinkedOpenHashSet;
+import it.unimi.dsi.fastutil.shorts.ShortOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
 import org.jetbrains.annotations.Nullable;
@@ -15,6 +14,7 @@ import core.content.ItemStack;
 import core.content.blocks.Workbench;
 import core.content.items.Item;
 
+import static core.Global.content;
 import static core.Global.player;
 
 public final class CraftNeeds {
@@ -23,15 +23,15 @@ public final class CraftNeeds {
     private CraftNeeds() {
     }
 
-    public static Object2IntOpenHashMap<Item> countPlayerItems() {
-        var counts = new Object2IntOpenHashMap<Item>();
+    public static Short2IntOpenHashMap countPlayerItems() {
+        var counts = new Short2IntOpenHashMap();
         if (player == null) {
             return counts;
         }
         for (ObjectArrayList<ItemStack> line : player.items()) {
             for (ItemStack stack : line) {
                 if (stack != null && stack.count() > 0) {
-                    counts.addTo(stack.item(), stack.count());
+                    counts.addTo(stack.item().id, stack.count());
                 }
             }
         }
@@ -60,12 +60,12 @@ public final class CraftNeeds {
         if (target.requirements == null || target.requirements.length == 0) {
             return true;
         }
-        Map<Item, Integer> counts = countPlayerItems();
+        var counts = countPlayerItems();
         for (ItemStack req : target.requirements) {
             if (req == null) {
                 continue;
             }
-            int have = counts.getOrDefault(req.item(), 0);
+            int have = counts.get(req.item().id);
             if (have < req.count()) {
                 return false;
             }
@@ -98,21 +98,21 @@ public final class CraftNeeds {
         }
     }
 
-    public static Set<Item> collectRelevantKeys(@Nullable Item target) {
+    public static LinkedHashSet<Item> collectRelevantKeys(@Nullable Item target) {
         LinkedHashSet<Item> result = new LinkedHashSet<>();
         if (target == null || target.requirements == null || target.requirements.length == 0 || player == null) {
             return result;
         }
-        Map<Item, Integer> counts = countPlayerItems();
-        Set<Item> visited = new HashSet<>();
-        visited.add(target);
+        var counts = countPlayerItems();
+        var visited = new ShortOpenHashSet();
+        visited.add(target.id);
 
         for (ItemStack req : target.requirements) {
             if (req == null) {
                 continue;
             }
             Item reqItem = req.item();
-            int have = counts.getOrDefault(reqItem, 0);
+            int have = counts.get(reqItem.id);
             if (have < req.count()) {
                 collectSubcraftMaterials(reqItem, counts, visited, 0, result);
             }
@@ -122,18 +122,18 @@ public final class CraftNeeds {
             if (req == null) {
                 continue;
             }
-            if (counts.getOrDefault(req.item(), 0) > 0) {
+            if (counts.get(req.item().id) > 0) {
                 result.add(req.item());
             }
         }
         return result;
     }
 
-    private static void collectSubcraftMaterials(Item item, Map<Item, Integer> counts, Set<Item> visited, int depth, LinkedHashSet<Item> out) {
+    private static void collectSubcraftMaterials(Item item, Short2IntOpenHashMap counts, ShortOpenHashSet visited, int depth, LinkedHashSet<Item> out) {
         if (depth >= MAX_SUBCRAFT_DEPTH || item.requirements == null || item.requirements.length == 0) {
             return;
         }
-        if (!canCraftHere(item) || !visited.add(item)) {
+        if (!canCraftHere(item) || !visited.add(item.id)) {
             return;
         }
         for (ItemStack subReq : item.requirements) {
@@ -141,7 +141,7 @@ public final class CraftNeeds {
                 continue;
             }
             Item subItem = subReq.item();
-            int have = counts.getOrDefault(subItem, 0);
+            int have = counts.get(subItem.id);
             if (have > 0) {
                 out.add(subItem);
             }
@@ -149,7 +149,7 @@ public final class CraftNeeds {
                 collectSubcraftMaterials(subItem, counts, visited, depth + 1, out);
             }
         }
-        visited.remove(item);
+        visited.remove(item.id);
     }
 
     private static boolean canCraftHere(Item item) {

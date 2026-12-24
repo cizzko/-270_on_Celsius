@@ -4,8 +4,8 @@ import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import core.Application;
@@ -40,7 +40,7 @@ public final class WorkbenchLogic {
     private static final int TITLE_COLOR = Color.rgba8888(235, 242, 255, 255);
     private static final int DESC_COLOR = Color.rgba8888(210, 225, 250, 240);
 
-    public static final EnumMap<Workbench.Tier, Workbench> nearbyWorkbench = new EnumMap<>(Workbench.Tier.class);
+    public static final EnumMap<Workbench.Tier, @NotNull Workbench> nearbyWorkbench = new EnumMap<>(Workbench.Tier.class);
 
     private static boolean inventoryWasOpenBeforeMenu;
 
@@ -147,14 +147,11 @@ public final class WorkbenchLogic {
     }
 
     private static List<Item> getCurrentItems() {
-        Set<Item> unique = new LinkedHashSet<>(content.getCraftsFor(null));
-        for (Workbench.Tier tier : Workbench.Tier.values()) {
-            Workbench wb = nearbyWorkbench.get(tier);
-            if (wb != null) {
-                List<Item> wbCrafts = content.getCraftsFor(wb);
-                if (wbCrafts != null) {
-                    unique.addAll(wbCrafts);
-                }
+        var unique = new LinkedHashSet<>(content.getCraftsFor(null));
+        for (Workbench wb : nearbyWorkbench.values()) {
+            List<Item> wbCrafts = content.getCraftsFor(wb);
+            if (wbCrafts != null) {
+                unique.addAll(wbCrafts);
             }
         }
         return new ArrayList<>(unique);

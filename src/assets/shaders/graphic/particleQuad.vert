@@ -8,8 +8,7 @@ layout(location = 2) in float a_size;
 layout(location = 3) in float a_alpha;
 layout(location = 4) in float a_angle;
 layout(location = 5) in float a_pulse;
-layout(location = 6) in float a_texIndex;
-layout(location = 7) in float a_color;
+layout(location = 6) in float a_color;
 
 out vec2 v_uv;
 out float v_alpha;

@@ -21,6 +21,8 @@ import java.nio.FloatBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.function.BiConsumer;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -161,6 +163,12 @@ public final class TherMapGpu implements Disposable {
     private MemorySegment uploadFloatBuf;
     private MemorySegment uploadIntBuf;
 
+    // Staging-переиспользование для glBufferSubData — полосками фиксированного
+    // размера, а не одним буфером на весь мир: одна непрерывная native-аллокация
+    // в 4*w*h байт (416160000 байт для мира в 104040000 клеток) на Windows падает с
+    // OutOfMemoryError (Unsafe.allocateMemory) задолго до исчерпания heap/VRAM.
+    private static final int UPLOAD_SCRATCH_MAX_ELEMENTS = 1 << 20;
+
     Shader thermalBuoyancy, prePressure, sor, pressureGradient, advection, hazeEma, hazeMedium, copyBuffers;
     private final ArrayList<Shader> kernels = new ArrayList<>();
 
@@ -180,6 +188,13 @@ public final class TherMapGpu implements Disposable {
     private final Object surfaceDirtyLock = new Object();
     private int[] surfaceDirtyIdx = new int[1024];
     private int surfaceDirtyCount = 0;
+
+    // Переиспользуемые scratch-буферы тика (пишутся только на tick-потоке):
+    // регион и прямоугольники дополнения не аллоцируют массивы на каждый тик.
+    private final int[] chunkBoundsScratch = new int[4];
+    private final int[] regionScratch = new int[4];
+    private final long[] complementScratch = new long[4];
+    private int activeRegionIterations;
 
     private int viewportSyncTick = -1;
     private int viewportSyncX;
@@ -213,6 +228,21 @@ public final class TherMapGpu implements Disposable {
     }
 
     public void init(int w, int h) {
+        try {
+            initInternal(w, h);
+        } catch (Throwable t) {
+            // Частично созданные SSBO/арена не должны остаться за хостом,
+            // вызывающий код уходит в CPU-фолбэк с уже освобождёнными ресурсами.
+            try {
+                dispose();
+            } catch (Throwable disposeError) {
+                t.addSuppressed(disposeError);
+            }
+            throw t;
+        }
+    }
+
+    private void initInternal(int w, int h) {
         if (inited) {
             dispose();
         }
@@ -261,8 +291,9 @@ public final class TherMapGpu implements Disposable {
         failedReadbacks = 0;
 
         uploadArena = Arena.ofShared();
-        uploadFloatBuf = uploadArena.allocate(ValueLayout.JAVA_FLOAT, n);
-        uploadIntBuf = uploadArena.allocate(ValueLayout.JAVA_INT, n);
+        int scratchElements = Math.max(1, Math.min(n, UPLOAD_SCRATCH_MAX_ELEMENTS));
+        uploadFloatBuf = uploadArena.allocate(ValueLayout.JAVA_FLOAT, scratchElements);
+        uploadIntBuf = uploadArena.allocate(ValueLayout.JAVA_INT, scratchElements);
 
         thermalBuoyancy = loadKernel("thermalBuoyancy");
         prePressure = loadKernel("prePressure");
@@ -479,27 +510,6 @@ public final class TherMapGpu implements Disposable {
         resident = false;
     }
 
-    public void uploadTempCells(int[] dirtyIdx, float[] curTemps, int count) {
-        requireInited();
-        if (count <= 0) {
-            return;
-        }
-        int runStart = dirtyIdx[0];
-        int runEnd = runStart;
-        for (int k = 1; k <= count; k++) {
-            int id = (k < count) ? dirtyIdx[k] : -2;
-            if (id == runEnd + 1) {
-                runEnd = id;
-                continue;
-            }
-            int len = runEnd - runStart + 1;
-            MemorySegment.copy(curTemps, runStart, uploadFloatBuf, ValueLayout.JAVA_FLOAT, 0, len);
-            subFloatAt(tInSsbo, (long) runStart * 4L, uploadFloatBuf.asSlice(0, (long) len * Float.BYTES));
-            runStart = id;
-            runEnd = id;
-        }
-    }
-
     private static final int STATIC_UPLOAD_CHUNK_WORDS = 16_384;
 
     @FunctionalInterface
@@ -558,12 +568,14 @@ public final class TherMapGpu implements Disposable {
         int runStart = -1;
         int runLength = 0;
         int prevWord = -1;
+        int chunkLimit = Math.min(STATIC_UPLOAD_CHUNK_WORDS,
+                (int) (uploadIntBuf.byteSize() / Integer.BYTES));
         for (int k = 0; k < count; k++) {
             int wordIdx = dirtyCells[k] >>> shift;
             if (wordIdx == prevWord) {
                 continue;
             }
-            if (runStart >= 0 && (wordIdx != prevWord + 1 || runLength >= STATIC_UPLOAD_CHUNK_WORDS)) {
+            if (runStart >= 0 && (wordIdx != prevWord + 1 || runLength >= chunkLimit)) {
                 if (!OpenGL.DSA && !bound) {
                     glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
                     bound = true;
@@ -623,15 +635,25 @@ public final class TherMapGpu implements Disposable {
     }
 
     private void fillFloat(int ssbo, float value) {
-        for (int i = 0; i < n; i++) {
-            uploadFloatBuf.setAtIndex(ValueLayout.JAVA_FLOAT, i, value);
+        int capacity = (int) (uploadFloatBuf.byteSize() / Float.BYTES);
+        for (int offset = 0; offset < n; offset += capacity) {
+            int len = Math.min(capacity, n - offset);
+            for (int i = 0; i < len; i++) {
+                uploadFloatBuf.setAtIndex(ValueLayout.JAVA_FLOAT, i, value);
+            }
+            subFloatAt(ssbo, (long) offset * Float.BYTES,
+                    uploadFloatBuf.asSlice(0, (long) len * Float.BYTES));
         }
-        subFloatAt(ssbo, 0L, uploadFloatBuf);
     }
 
     private void subFloat(int ssbo, float[] rowMajor) {
-        MemorySegment.copy(rowMajor, 0, uploadFloatBuf, ValueLayout.JAVA_FLOAT, 0, rowMajor.length);
-        subFloatAt(ssbo, 0L, uploadFloatBuf.asSlice(0, (long) rowMajor.length * Float.BYTES));
+        int capacity = (int) (uploadFloatBuf.byteSize() / Float.BYTES);
+        for (int offset = 0; offset < rowMajor.length; offset += capacity) {
+            int len = Math.min(capacity, rowMajor.length - offset);
+            MemorySegment.copy(rowMajor, offset, uploadFloatBuf, ValueLayout.JAVA_FLOAT, 0, len);
+            subFloatAt(ssbo, (long) offset * Float.BYTES,
+                    uploadFloatBuf.asSlice(0, (long) len * Float.BYTES));
+        }
     }
 
     private static void subFloatAt(int ssbo, long offset, MemorySegment data) {
@@ -654,39 +676,57 @@ public final class TherMapGpu implements Disposable {
 
     private void subBits(int ssbo, long[] bits, int bitCount) {
         int words = (bitCount + 31) >>> 5;
-        for (int i = 0; i < words; i++) {
-            uploadIntBuf.setAtIndex(ValueLayout.JAVA_INT, i, bitWord(bits, i));
+        int capacity = (int) (uploadIntBuf.byteSize() / Integer.BYTES);
+        for (int start = 0; start < words; start += capacity) {
+            int len = Math.min(capacity, words - start);
+            for (int i = 0; i < len; i++) {
+                uploadIntBuf.setAtIndex(ValueLayout.JAVA_INT, i, bitWord(bits, start + i));
+            }
+            ssboSubData(ssbo, (long) start * Integer.BYTES,
+                    uploadIntBuf.asSlice(0, (long) len * Integer.BYTES));
         }
-        ssboSubData(ssbo, uploadIntBuf.asSlice(0, (long) words * 4L));
     }
 
     private void subShorts(int ssbo, short[] rowMajor) {
         int words = (rowMajor.length + 1) >>> 1;
-        for (int i = 0; i < words; i++) {
-            uploadIntBuf.setAtIndex(ValueLayout.JAVA_INT, i, shortWord(rowMajor, i));
+        int capacity = (int) (uploadIntBuf.byteSize() / Integer.BYTES);
+        for (int start = 0; start < words; start += capacity) {
+            int len = Math.min(capacity, words - start);
+            for (int i = 0; i < len; i++) {
+                uploadIntBuf.setAtIndex(ValueLayout.JAVA_INT, i, shortWord(rowMajor, start + i));
+            }
+            ssboSubData(ssbo, (long) start * Integer.BYTES,
+                    uploadIntBuf.asSlice(0, (long) len * Integer.BYTES));
         }
-        ssboSubData(ssbo, uploadIntBuf.asSlice(0, (long) words * 4L));
     }
 
-    private void ssboSubData(int ssbo, MemorySegment ptr) {
+    private void ssboSubData(int ssbo, long offset, MemorySegment ptr) {
         long size = ptr.byteSize();
         long address = ptr.address();
         if (OpenGL.DSA) {
-            nglNamedBufferSubData(ssbo, 0L, size, address);
+            nglNamedBufferSubData(ssbo, offset, size, address);
         } else {
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-            nglBufferSubData(GL_SHADER_STORAGE_BUFFER, 0L, size, address);
+            nglBufferSubData(GL_SHADER_STORAGE_BUFFER, offset, size, address);
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
         }
     }
 
     private void subBytes(int ssbo, byte[] rowMajor) {
-        MemorySegment.copy(rowMajor, 0, uploadIntBuf, ValueLayout.JAVA_BYTE, 0, rowMajor.length);
-        long bytes = ((long) rowMajor.length + 3L) & ~3L;
-        for (long i = rowMajor.length; i < bytes; i++) {
-            uploadIntBuf.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
+        long packedBytes = ((long) rowMajor.length + 3L) & ~3L;
+        long capacityBytes = uploadIntBuf.byteSize();
+        for (long offset = 0; offset < packedBytes; offset += capacityBytes) {
+            int chunkBytes = (int) Math.min(capacityBytes, packedBytes - offset);
+            long chunkEnd = offset + chunkBytes;
+            int copyBytes = (int) Math.max(0L, Math.min((long) chunkBytes, (long) rowMajor.length - offset));
+            if (copyBytes > 0) {
+                MemorySegment.copy(rowMajor, (int) offset, uploadIntBuf, ValueLayout.JAVA_BYTE, 0, copyBytes);
+            }
+            for (long i = Math.max(offset, (long) rowMajor.length); i < chunkEnd; i++) {
+                uploadIntBuf.set(ValueLayout.JAVA_BYTE, (int) (i - offset), (byte) 0);
+            }
+            ssboSubData(ssbo, offset, uploadIntBuf.asSlice(0, chunkBytes));
         }
-        ssboSubData(ssbo, uploadIntBuf.asSlice(0, bytes));
     }
 
     private void getFloat(int ssbo, float[] dst) {
@@ -1101,9 +1141,6 @@ public final class TherMapGpu implements Disposable {
     public void dispatchGradientK(Shader k, float gradP, int[] region) {
         requireInited();
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.Mask, maskSsbo);
-        // In-place: шейдер читает только свою скорость и соседей по давлению,
-        // поэтому ping-pong не нужен — а с ним региональный диспатч не требует
-        // identity-copy вне региона, и маски не получают stale из чужого буфера.
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.Vx, vxInSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.Vy, vyInSsbo);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.PressureGradientShader.P, densitySsbo);
@@ -1145,8 +1182,8 @@ public final class TherMapGpu implements Disposable {
      * получить входные значения (семантика неактивных чанков в CPU — заморозка).
      */
     private void copyOutsideRegion(int[] region) {
-        int[][] rects = complementRects(region, w, h);
-        if (rects.length == 0) {
+        int rectCount = fillComplementRects(complementScratch, region, w, h);
+        if (rectCount == 0) {
             return;
         }
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, Bindings.CopyBuffersShader.TIn, tInSsbo);
@@ -1158,41 +1195,52 @@ public final class TherMapGpu implements Disposable {
         copyBuffers.use();
         copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_worldWidth, w);
         copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_worldHeight, h);
-        for (int[] rect : rects) {
-            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyX, rect[0]);
-            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyY, rect[1]);
-            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyWidth, rect[2]);
-            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyHeight, rect[3]);
-            dispatchKernel(rect[2], rect[3]);
+        for (int i = 0; i < rectCount; i++) {
+            long packed = complementScratch[i];
+            int rectW = (int) (packed >>> 32) & 0xFFFF;
+            int rectH = (int) (packed >>> 48) & 0xFFFF;
+            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyX, (int) packed & 0xFFFF);
+            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyY, (int) (packed >>> 16) & 0xFFFF);
+            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyWidth, rectW);
+            copyBuffers.setUniformInt(Uniforms.CopyBuffersShader.u_copyHeight, rectH);
+            dispatchKernel(rectW, rectH);
         }
     }
 
-    /** Прямоугольники дополнения региона в мире: верхняя/нижняя полосы на всю ширину + левый/правый между ними. */
-    static int[][] complementRects(int[] region, int worldW, int worldH) {
+    /** Прямоугольник {x,y,w,h} в одном long: четыре uint16 (мировые координаты ≤30000 по лимиту мира, влезают в short). */
+    static long packRect(int x, int y, int w, int h) {
+        return (x & 0xFFFFL) | ((y & 0xFFFFL) << 16) | ((w & 0xFFFFL) << 32) | ((h & 0xFFFFL) << 48);
+    }
+
+    /**
+     * Прямоугольники дополнения региона в мире (верхняя/нижняя полосы на всю ширину
+     * + левый/правый между ними), упакованные в {@code out} через {@link #packRect};
+     * {@code out.length} должен быть ≥4. Координаты обязаны влезать в uint16 —
+     * вызывающий следит, чтобы мир больше 65535 по оси был полным регионом (дополнение пусто).
+     *
+     * @return число прямоугольников
+     */
+    static int fillComplementRects(long[] out, int[] region, int worldW, int worldH) {
         int x = region[0], y = region[1], rw = region[2], rh = region[3];
-        java.util.List<int[]> rects = new java.util.ArrayList<>(4);
+        int n = 0;
         if (y > 0) {
-            rects.add(new int[]{0, 0, worldW, y});
+            out[n++] = packRect(0, 0, worldW, y);
         }
         if (y + rh < worldH) {
-            rects.add(new int[]{0, y + rh, worldW, worldH - (y + rh)});
+            out[n++] = packRect(0, y + rh, worldW, worldH - (y + rh));
         }
         if (x > 0) {
-            rects.add(new int[]{0, y, x, rh});
+            out[n++] = packRect(0, y, x, rh);
         }
         if (x + rw < worldW) {
-            rects.add(new int[]{x + rw, y, worldW - (x + rw), rh});
+            out[n++] = packRect(x + rw, y, worldW - (x + rw), rh);
         }
-        return rects.toArray(new int[0][]);
+        return n;
     }
 
     void dispatchKernel(int width, int height) {
         glDispatchCompute(groupsX(width), groupsY(height), 1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-    }
-
-    void dispatchKernel(int width) {
-        dispatchKernel(width, h);
     }
 
     // region Haze dispatch window
@@ -1393,7 +1441,7 @@ public final class TherMapGpu implements Disposable {
             return;
         }
         if (tempDirtyCount >= tempDirtyRuns.length) {
-            tempDirtyRuns = java.util.Arrays.copyOf(tempDirtyRuns, tempDirtyRuns.length * 2);
+            tempDirtyRuns = Arrays.copyOf(tempDirtyRuns, tempDirtyRuns.length * 2);
         }
         tempDirtyRuns[tempDirtyCount++] = packTempRun(startIdx, length);
     }
@@ -1411,7 +1459,7 @@ public final class TherMapGpu implements Disposable {
         if (count <= 0) {
             return 0;
         }
-        java.util.Arrays.sort(runs, 0, count);
+        Arrays.sort(runs, 0, count);
         int write = 0;
         long mergedStart = runs[0] >>> 32;
         long mergedEnd = mergedStart + (runs[0] & 0xFFFF_FFFFL);
@@ -1436,7 +1484,7 @@ public final class TherMapGpu implements Disposable {
         }
         synchronized (surfaceDirtyLock) {
             if (surfaceDirtyCount >= surfaceDirtyIdx.length) {
-                surfaceDirtyIdx = java.util.Arrays.copyOf(surfaceDirtyIdx, surfaceDirtyIdx.length * 2);
+                surfaceDirtyIdx = Arrays.copyOf(surfaceDirtyIdx, surfaceDirtyIdx.length * 2);
             }
             surfaceDirtyIdx[surfaceDirtyCount++] = x;
         }
@@ -1457,13 +1505,13 @@ public final class TherMapGpu implements Disposable {
             if (count <= 0) {
                 return;
             }
-            columns = java.util.Arrays.copyOf(surfaceDirtyIdx, count);
+            columns = Arrays.copyOf(surfaceDirtyIdx, count);
         }
         short[] surfaceY = world != null ? world.surfaces : null;
         if (surfaceY == null || surfaceY.length != w) {
             return;
         }
-        java.util.Arrays.sort(columns);
+        Arrays.sort(columns);
         int uniq = 0;
         for (int k = 0; k < count; k++) {
             int col = columns[k];
@@ -1489,7 +1537,7 @@ public final class TherMapGpu implements Disposable {
         }
         int idx = pos2index(x, y);
         if (staticDirtyCount >= staticDirtyIdx.length) {
-            staticDirtyIdx = java.util.Arrays.copyOf(staticDirtyIdx, staticDirtyIdx.length * 2);
+            staticDirtyIdx = Arrays.copyOf(staticDirtyIdx, staticDirtyIdx.length * 2);
         }
         staticDirtyIdx[staticDirtyCount++] = idx;
     }
@@ -1502,7 +1550,7 @@ public final class TherMapGpu implements Disposable {
         }
         int cells = WORLD_WIDTH * WORLD_HEIGHT;
         int[] idx = staticDirtyIdx;
-        java.util.Arrays.sort(idx, 0, count);
+        Arrays.sort(idx, 0, count);
         int uniq = 0;
         for (int k = 0; k < count; k++) {
             int cell = idx[k];
@@ -1545,12 +1593,17 @@ public final class TherMapGpu implements Disposable {
             uploadTemps(t);
             return;
         }
+        int capacity = (int) (uploadFloatBuf.byteSize() / Float.BYTES);
         for (int i = 0; i < merged; i++) {
             long run = runs[i];
             int startIdx = (int) (run >>> 32);
             int len = (int) run;
-            MemorySegment.copy(t, startIdx, uploadFloatBuf, ValueLayout.JAVA_FLOAT, 0, len);
-            subFloatAt(tInSsbo, (long) startIdx * 4L, uploadFloatBuf.asSlice(0, (long) len * Float.BYTES));
+            for (int done = 0; done < len; done += capacity) {
+                int chunk = Math.min(capacity, len - done);
+                MemorySegment.copy(t, startIdx + done, uploadFloatBuf, ValueLayout.JAVA_FLOAT, 0, chunk);
+                subFloatAt(tInSsbo, (long) (startIdx + done) * Float.BYTES,
+                        uploadFloatBuf.asSlice(0, (long) chunk * Float.BYTES));
+            }
         }
     }
 
@@ -1642,7 +1695,7 @@ public final class TherMapGpu implements Disposable {
                 }
             }
 
-            ActiveRegion activeRegion = computeActiveRegion();
+            int[] activeRegion = computeActiveRegion();
 
             long profThermal = ScopeProfiler.begin();
             try {
@@ -1661,9 +1714,9 @@ public final class TherMapGpu implements Disposable {
                                 USE_SOLAR_HEATING,
                                 SOLAR_FLUX,
                                 DISABLE_VELOCITY_DIFFUSION),
-                        COOLING_SLOPE, activeRegion.bounds());
+                        COOLING_SLOPE, activeRegion);
                 // Синхронизирует оба ping-pong буфера вне региона сразу для thermal и advection.
-                copyOutsideRegion(activeRegion.bounds());
+                copyOutsideRegion(activeRegion);
             } finally {
                 GpuTimer.end();
                 ScopeProfiler.end("cpu.thermal", profThermal);
@@ -1671,7 +1724,7 @@ public final class TherMapGpu implements Disposable {
 
             swap();
 
-            runGpuPressureAndAdvection(activeRegion.bounds(), activeRegion.iterations());
+            runGpuPressureAndAdvection(activeRegion, activeRegionIterations);
 
             swap();
 
@@ -1731,34 +1784,47 @@ public final class TherMapGpu implements Disposable {
         }
     }
 
-    private record ActiveRegion(int[] bounds, int iterations) {}
-
     /**
-     * Единый регион диспатча на тик: bbox активных чанков + halo, объединённый
-     * с прямоугольником видимой области (как в CPU, где все стадии идут только
-     * по активным чанкам). Нет активных чанков — весь мир. Вне региона всё
-     * заморожено: density/divergence не затухают, ping-pong буферы получают
-     * identity-copy — как неактивные чанки в CPU.
+     * Единый регион диспатча на тик в {@link #regionScratch} (переиспользуемый буфер,
+     * без аллокаций): bbox активных чанков + halo, объединённый с прямоугольником
+     * видимой области (как в CPU, где все стадии идут только по активным чанкам).
+     * Нет активных чанков — весь мир. Вне региона всё заморожено:
+     * density/divergence не затухают, ping-pong буферы получают identity-copy —
+     * как неактивные чанки в CPU. Число итераций SOR — в {@link #activeRegionIterations}.
      */
-    private ActiveRegion computeActiveRegion() {
-        int[] chunkBounds = activeChunkBounds();
-        int activeDiameter = chunkBounds == null ? 64
-                : Math.max((chunkBounds[2] - chunkBounds[0] + 1) << chunkShift,
-                           (chunkBounds[3] - chunkBounds[1] + 1) << chunkShift);
+    private int[] computeActiveRegion() {
+        boolean hasActive = fillActiveChunkBounds();
+        int activeDiameter = !hasActive ? 64
+                : Math.max((chunkBoundsScratch[2] - chunkBoundsScratch[0] + 1) << chunkShift,
+                           (chunkBoundsScratch[3] - chunkBoundsScratch[1] + 1) << chunkShift);
         int iterations = TemperatureMap.adaptiveIterations(Math.max(activeDiameter, 64));
+        activeRegionIterations = iterations;
+        int[] region = regionScratch;
+        if (w > 0xFFFF || h > 0xFFFF) {
+            // Упаковка дополнения в uint16 не влезает — недостижимо на аллоцируемых
+            // мирах (лимит 30000), но на всякий случай: полный регион, дополнение пусто.
+            region[0] = region[1] = 0;
+            region[2] = w;
+            region[3] = h;
+            return region;
+        }
         // halo >= 4 чанков (или 2 клеток на итерацию SOR) накрывает распространение
         // за решаемые итерации и миграционный фронт при движении камеры/плюма.
         int halo = Math.max((1 << chunkShift) * 4, iterations * 2);
-        int[] region = chunkBounds == null
-                ? new int[]{0, 0, w, h}
-                : resolveSorRegion(chunkBounds[0] << chunkShift, chunkBounds[1] << chunkShift,
-                        (chunkBounds[2] + 1) << chunkShift, (chunkBounds[3] + 1) << chunkShift,
-                        halo, w, h);
+        if (!hasActive) {
+            region[0] = region[1] = 0;
+            region[2] = w;
+            region[3] = h;
+        } else {
+            resolveSorRegionInto(region, chunkBoundsScratch[0] << chunkShift, chunkBoundsScratch[1] << chunkShift,
+                    (chunkBoundsScratch[2] + 1) << chunkShift, (chunkBoundsScratch[3] + 1) << chunkShift,
+                    halo, w, h);
+        }
         if (viewportSyncTick >= 0 && viewportSyncW > 0 && viewportSyncH > 0) {
-            region = unionSorRegion(region, viewportSyncX, viewportSyncY,
+            unionSorRegionInto(region, viewportSyncX, viewportSyncY,
                     viewportSyncW, viewportSyncH, w, h);
         }
-        return new ActiveRegion(region, iterations);
+        return region;
     }
 
     private void runGpuPressureAndAdvection(int[] region, int iterations) {
@@ -1817,11 +1883,11 @@ public final class TherMapGpu implements Disposable {
         }
     }
 
-    /** Границы активных чанков {minCx, minCy, maxCx, maxCy} или null, если активных нет. */
-    private int[] activeChunkBounds() {
+    /** Границы активных чанков в {@link #chunkBoundsScratch}; false — активных нет. */
+    private boolean fillActiveChunkBounds() {
         int chunkCount = activeChunkCount;
         if (chunkCount == 0) {
-            return null;
+            return false;
         }
         int minCx = chunksX, maxCx = -1, minCy = chunksY, maxCy = -1;
         for (int i = 0; i < chunkCount; i++) {
@@ -1834,7 +1900,11 @@ public final class TherMapGpu implements Disposable {
             minCy = Math.min(minCy, cy);
             maxCy = Math.max(maxCy, cy);
         }
-        return new int[]{minCx, minCy, maxCx, maxCy};
+        chunkBoundsScratch[0] = minCx;
+        chunkBoundsScratch[1] = minCy;
+        chunkBoundsScratch[2] = maxCx;
+        chunkBoundsScratch[3] = maxCy;
+        return true;
     }
 
     /**
@@ -1845,22 +1915,43 @@ public final class TherMapGpu implements Disposable {
      */
     static int[] resolveSorRegion(int blockMinX, int blockMinY, int blockMaxX, int blockMaxY,
                                   int halo, int worldW, int worldH) {
+        return resolveSorRegionInto(new int[4], blockMinX, blockMinY, blockMaxX, blockMaxY,
+                halo, worldW, worldH);
+    }
+
+    /** Как {@link #resolveSorRegion}, но пишет в переданный массив (без аллокации в тике). */
+    static int[] resolveSorRegionInto(int[] out, int blockMinX, int blockMinY, int blockMaxX, int blockMaxY,
+                                      int halo, int worldW, int worldH) {
         if (worldW <= 0 || worldH <= 0) {
-            return new int[]{0, 0, 0, 0};
+            out[0] = out[1] = out[2] = out[3] = 0;
+            return out;
         }
         int x0 = Math.clamp(blockMinX - halo, 0, worldW);
         int y0 = Math.clamp(blockMinY - halo, 0, worldH);
         int x1 = Math.clamp(blockMaxX + halo, 0, worldW);
         int y1 = Math.clamp(blockMaxY + halo, 0, worldH);
         if (x0 >= x1 || y0 >= y1) {
-            return new int[]{0, 0, worldW, worldH};
+            out[0] = out[1] = 0;
+            out[2] = worldW;
+            out[3] = worldH;
+            return out;
         }
-        return new int[]{x0, y0, x1 - x0, y1 - y0};
+        out[0] = x0;
+        out[1] = y0;
+        out[2] = x1 - x0;
+        out[3] = y1 - y0;
+        return out;
     }
 
     /** SOR-регион, расширенный прямоугольником видимой области (видимое дальнее поле тоже под проекцией). */
     static int[] unionSorRegion(int[] region, int viewX, int viewY, int viewW, int viewH,
                                 int worldW, int worldH) {
+        return unionSorRegionInto(region.clone(), viewX, viewY, viewW, viewH, worldW, worldH);
+    }
+
+    /** Как {@link #unionSorRegion}, но мутирует переданный массив региона на месте. */
+    static int[] unionSorRegionInto(int[] region, int viewX, int viewY, int viewW, int viewH,
+                                    int worldW, int worldH) {
         int x0 = Math.min(region[0], Math.clamp(viewX, 0, worldW));
         int y0 = Math.min(region[1], Math.clamp(viewY, 0, worldH));
         int x1 = Math.max(region[0] + region[2], Math.clamp(viewX + viewW, 0, worldW));
@@ -1868,7 +1959,11 @@ public final class TherMapGpu implements Disposable {
         if (x0 >= x1 || y0 >= y1) {
             return region;
         }
-        return new int[]{x0, y0, x1 - x0, y1 - y0};
+        region[0] = x0;
+        region[1] = y0;
+        region[2] = x1 - x0;
+        region[3] = y1 - y0;
+        return region;
     }
 
     /**
@@ -1880,7 +1975,7 @@ public final class TherMapGpu implements Disposable {
     static int markHotViewportChunks(float[] dst, int dstOffset, int dstStride,
                                      int originX, int originY, int rw, int rh,
                                      float threshold, int shift,
-                                     java.util.function.BiConsumer<Integer, Integer> marker) {
+                                     BiConsumer<Integer, Integer> marker) {
         int marked = 0;
         int lastCx = Integer.MIN_VALUE, lastCy = Integer.MIN_VALUE;
         for (int r = 0; r < rh; r++) {
@@ -1999,6 +2094,7 @@ public final class TherMapGpu implements Disposable {
         if (uploadArena != null) {
             uploadArena.close();
             uploadArena = null;
+            uploadFloatBuf = null;
             uploadIntBuf = null;
         }
         if (inited) {

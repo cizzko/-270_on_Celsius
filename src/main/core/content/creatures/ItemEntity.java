@@ -27,7 +27,10 @@ public final class ItemEntity implements LivingEntity {
     public static final int ITEM_DROPPED_SIZE   = 32; // пиксели
     public static final int MOVE_DST            = 3;  // блоки
 
-    private static final byte FLAG_DEAD = 1;
+    private static final byte FLAG_DEAD     = 1 << 0;
+    private static final byte FLAG_PREVIEW  = 1 << 1;
+    private static final byte FLAG_SELECTED = 1 << 2;
+    private static final byte FLAG_PINNED   = 1 << 3;
 
     public short id;
     public long flags;
@@ -36,9 +39,6 @@ public final class ItemEntity implements LivingEntity {
     private double lastX, lastY;
 
     public final ItemStack itemStack;
-    public boolean preview;
-    public boolean selected;
-    public boolean pinned;
 
     public float hp, phase;
     private float bendPhase;
@@ -65,6 +65,15 @@ public final class ItemEntity implements LivingEntity {
     }
     private boolean isFlag(int flag) { return (flags & flag) != 0; }
 
+    public boolean isPreview() { return isFlag(FLAG_PREVIEW); }
+    public void setPreview(boolean state) { setFlag(FLAG_PREVIEW, state); }
+
+    public boolean isSelected() { return isFlag(FLAG_SELECTED); }
+    public void setSelected(boolean state) { setFlag(FLAG_SELECTED, state); }
+
+    public boolean isPinned() { return isFlag(FLAG_PINNED); }
+    public void setPinned(boolean state) { setFlag(FLAG_PINNED, state); }
+
     public short id() {
         return id;
     }
@@ -80,7 +89,7 @@ public final class ItemEntity implements LivingEntity {
     }
 
     public CollisionResult onCollide(PhysicalBody them) {
-        if (preview) {
+        if (isPreview()) {
             return CollisionResult.WALKTHROUGH;
         }
         if (them instanceof InventoryComponent comp) {
@@ -110,7 +119,7 @@ public final class ItemEntity implements LivingEntity {
     public float height() { return toWorld(ITEM_DROPPED_SIZE); }
 
     public void update() {
-        if (preview) {
+        if (isPreview()) {
             return;
         }
 
@@ -250,7 +259,7 @@ public final class ItemEntity implements LivingEntity {
     public double drawY() { return Physics.applyAlpha(lastY, y) + bobOffset(); }
 
     public void splatLinkLight(ShadowMap.Emitter out, PlayerEntity player) {
-        if (!preview || player == null) {
+        if (!isPreview() || player == null) {
             return;
         }
         if (linkBroken()) {
@@ -285,17 +294,17 @@ public final class ItemEntity implements LivingEntity {
         float w = width();
         Color shadow = ShadowMap.getEntityColorTo(rx, ry, w, w, TmpShapes.c1);
 
-        if (preview && Inventory.inventoryOpen) {
+        if (isPreview() && Inventory.inventoryOpen) {
             drawPlayerLink(posX + w * 0.5f, posY + w * 0.5f, w * 0.5f);
         }
 
         StackfulRender.draw(itemStack.item().texture, shadow.rgba8888(), posX, posY, w, w);
         float framePad = toWorld(2f);
-        if (selected) {
+        if (isSelected()) {
             Fill.rectangleBorder(posX - framePad, posY - framePad, w + framePad * 2f, w + framePad * 2f,
                     toWorld(1.5f), Color.rgba8888(255, 255, 255, 210));
         }
-        if (pinned) {
+        if (isPinned()) {
             Fill.rectangleBorder(posX - framePad, posY - framePad, w + framePad * 2f, w + framePad * 2f,
                     toWorld(1.5f), Color.rgba8888(255, 196, 74, 235));
         }

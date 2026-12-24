@@ -9,7 +9,7 @@ public final class ParticleType {
     public final int maxInstances;
     public final int floatStride;
 
-    public static final int SPHERE_FLOATS = 8;
+    public static final int SPHERE_FLOATS = 7;
 
     public ParticleType(String name, GpuParticleBuffer buffer, Shader shader, int maxInstances) {
         this.name = name;

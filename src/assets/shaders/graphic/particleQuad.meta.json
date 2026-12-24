@@ -40,13 +40,6 @@
       "divisor": 1,
       "stream": 1
     },
-    "a_texIndex": {
-      "size": 1,
-      "type": "FLOAT",
-      "format": "DIRECT",
-      "divisor": 1,
-      "stream": 1
-    },
     "a_color": {
       "size": 1,
       "type": "FLOAT",

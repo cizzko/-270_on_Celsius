@@ -98,7 +98,7 @@ public final class TemperatureMap implements Disposable {
     private static int snapCap = 0;
     private static boolean snapPrimed = false;
 
-    public static int chunkShift = 5;
+    public static final int chunkShift = 5;
 
     public static float SLEEP_TEMP_THRESHOLD = 0.3f;
     public static float SLEEP_VELOCITY_THRESHOLD = 0.1f;
@@ -176,7 +176,6 @@ public final class TemperatureMap implements Disposable {
     // Incremented on the tick thread (render thread in GPU mode, scheduler thread in CPU mode),
     // read by viewport sync from another thread.
     static final AtomicInteger frameCounter = new AtomicInteger();
-
 
     static int WORLD_WIDTH, WORLD_HEIGHT;
 
@@ -348,7 +347,7 @@ public final class TemperatureMap implements Disposable {
         if (!onCpu) {
             try {
                 gpuMode = Boolean.TRUE.equals(renderThread.submitAndWait(TemperatureMap::initGpu));
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 log.error("", e);
             }
         }
@@ -807,9 +806,6 @@ public final class TemperatureMap implements Disposable {
         }
     }
 
-
-
-
     static void ensureCpuMirrorBuffers() {
         int length = WORLD_WIDTH * WORLD_HEIGHT;
         if (vx == null) {
@@ -844,12 +840,15 @@ public final class TemperatureMap implements Disposable {
             host.init(WORLD_WIDTH, WORLD_HEIGHT);
             gpuHost = host;
             return true;
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            // Throwable, а не Exception: отказ аллокации внутри init (например
+            // OutOfMemoryError из Arena.allocate) — это Error, и он обязан
+            // уходить в CPU-фолбэк ниже, а не убивать игру.
             log.error("", e);
             if (host != null) {
                 try {
                     host.dispose();
-                } catch (Exception de) {
+                } catch (Throwable de) {
                     log.error("", de);
                 }
             }
@@ -1039,7 +1038,6 @@ public final class TemperatureMap implements Disposable {
         temps[idx] += temp;
         TherMapCpu cpu = cpuHost;
         if (cpu != null) {
-            // Пишем и в back-буфер: иначе значение из фронта выбрасывается при swap.
             cpu.addTempBack(idx, temp);
         }
         TherMapGpu gpu = gpuHost;
@@ -1062,7 +1060,7 @@ public final class TemperatureMap implements Disposable {
      * фронт и back-буфер: каждая строка приземлится в оба буфера, как при поблочном addTemp.
      */
     public static void addTempRect(int startX, int startY, int endX, int endY, float delta) {
-        if (delta == 0f || temps == null) {
+        if (delta == 0f) {
             return;
         }
         int x0 = Math.max(startX, 0);
@@ -1078,11 +1076,10 @@ public final class TemperatureMap implements Disposable {
         for (int y = y0; y < y1; y++) {
             int rowStart = y * WORLD_WIDTH + x0;
             float[] t = temps;
-            for (int i = rowStart; i < rowStart + rowLen; i++) {
+            for (int i = rowStart, rowEnd = rowStart + rowLen; i < rowEnd; i++) {
                 t[i] += delta;
             }
             if (cpu != null) {
-                // Пишем и в back-буфер: иначе значение из фронта выбрасывается при swap.
                 cpu.addTempBackRange(rowStart, rowLen, delta);
             }
             if (gpu != null) {

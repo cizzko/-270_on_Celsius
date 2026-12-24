@@ -121,7 +121,7 @@ public final class Physics {
                 if (me == them) {
                     return;
                 }
-                if (them instanceof ItemEntity itemEntity && itemEntity.preview) {
+                if (them instanceof ItemEntity itemEntity && itemEntity.isPreview()) {
                     return;
                 }
 
@@ -248,7 +248,7 @@ public final class Physics {
 
     private static void simulateEntity(LivingEntity ent) {
         //todo я уверен это можно оформить красивее
-        if (ent instanceof ItemEntity itemEntity && itemEntity.preview) {
+        if (ent instanceof ItemEntity itemEntity && itemEntity.isPreview()) {
             return;
         }
 

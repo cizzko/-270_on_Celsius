@@ -6,6 +6,7 @@ import core.content.*;
 import core.content.blocks.Block;
 import core.g2d.Atlas;
 import org.jetbrains.annotations.MustBeInvokedByOverriders;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Objects;

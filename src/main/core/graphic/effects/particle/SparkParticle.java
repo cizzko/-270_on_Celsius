@@ -24,7 +24,6 @@ public class SparkParticle extends SphereParticle {
         this.gravity = gravity;
         this.alpha = 1f;
         this.pulse = 0f;
-        this.texIndex = 0;
         this.color = Float.intBitsToFloat(Color.white);
         this.alive = true;
     }

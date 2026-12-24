@@ -5,10 +5,9 @@ import java.nio.FloatBuffer;
 public abstract class SphereParticle extends Particle {
     public float angle;
     public float pulse;
-    public int texIndex;
     public float color;
 
-    private static final int INSTANCE_FLOATS = 8;
+    private static final int INSTANCE_FLOATS = 7;
 
     @Override
     public void writeTo(FloatBuffer dst, int instanceIndex) {
@@ -19,7 +18,6 @@ public abstract class SphereParticle extends Particle {
         dst.put(base + 3, alpha);
         dst.put(base + 4, angle);
         dst.put(base + 5, pulse);
-        dst.put(base + 6, texIndex);
-        dst.put(base + 7, color);
+        dst.put(base + 6, color);
     }
 }

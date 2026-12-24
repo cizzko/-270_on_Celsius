@@ -22,7 +22,6 @@ public final class SuctionParticle extends SphereParticle {
         color = Float.intBitsToFloat(rgba8888);
         alpha = 0f;
         pulse = 0f;
-        texIndex = 0;
         age = 0f;
         alive = true;
     }

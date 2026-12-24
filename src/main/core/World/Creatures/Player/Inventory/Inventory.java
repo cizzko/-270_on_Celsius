@@ -1,25 +1,16 @@
 package core.World.Creatures.Player.Inventory;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import java.util.Queue;
-import java.util.Set;
 import java.util.SplittableRandom;
 import java.util.random.RandomGenerator;
 
-import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
-import it.unimi.dsi.fastutil.ints.IntComparator;
-import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
-import it.unimi.dsi.fastutil.ints.IntSet;
+import it.unimi.dsi.fastutil.ints.*;
+import it.unimi.dsi.fastutil.shorts.Short2IntLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.shorts.Short2IntOpenHashMap;
+import it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.shorts.ShortArrays;
+import it.unimi.dsi.fastutil.shorts.ShortOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import core.Time;
 import core.World.Creatures.Physics;
@@ -41,6 +32,7 @@ import core.math.Point2i;
 import core.math.Vector2d;
 import core.util.Config;
 import core.util.FixedBitset;
+import org.jetbrains.annotations.NotNull;
 
 import static core.Global.*;
 import static core.World.WorldUtils.getDistanceToMouse;
@@ -81,15 +73,15 @@ public class Inventory {
 
     private static int scrollOffset = 0;
 
-    private static final ArrayList<ItemStack> allItems = new ArrayList<>();
-    private static final ArrayList<Point2i> allSlots = new ArrayList<>();
-    private static final ArrayList<ActiveEntity> activeEntities = new ArrayList<>();
-    private static final ArrayList<Integer> display = new ArrayList<>();
-    private static final ArrayList<Point2i> targets = new ArrayList<>();
+    private static final ArrayList<@NotNull ItemStack> allItems = new ArrayList<>();
+    private static final ArrayList<@NotNull Point2i> allSlots = new ArrayList<>();
+    private static final ArrayList<@NotNull ActiveEntity> activeEntities = new ArrayList<>();
+    private static final IntArrayList display = new IntArrayList();
+    private static final ArrayList<@NotNull Point2i> targets = new ArrayList<>();
 
-    private static final Map<String, Integer> pinned = new LinkedHashMap<>();
+    private static final Short2IntLinkedOpenHashMap pinned = new Short2IntLinkedOpenHashMap();
     private static final Int2IntOpenHashMap candidateByItem = new Int2IntOpenHashMap();
-    private static final Map<String, Point2i> relCell = new HashMap<>();
+    private static final Short2ObjectOpenHashMap<Point2i> relCell = new Short2ObjectOpenHashMap<>();
     private static int lastScroll = 0;
     private static long lastSig = 0;
     private static long lastStackSig = 0;
@@ -131,6 +123,13 @@ public class Inventory {
     }
 
     public static void update() {
+        if (player != null && player.isDead()) {
+            if (inventoryOpen) {
+                setOpen(false);
+            }
+            WorkbenchLogic.closeBuildMenu();
+            return;
+        }
         if (frozen) {
             return;
         }
@@ -293,8 +292,8 @@ public class Inventory {
         public float dragStartX, dragStartY;
         public double dragGrabX, dragGrabY;
         public int dragFromX, dragFromY;
-        public Map<String, Integer> pinned = new HashMap<>();
-        public Map<String, Point2i> relCell = new HashMap<>();
+        public Short2IntLinkedOpenHashMap pinned = new Short2IntLinkedOpenHashMap();
+        public Short2ObjectOpenHashMap<Point2i> relCell = new Short2ObjectOpenHashMap<>();
     }
 
     //todo красота какая
@@ -315,8 +314,8 @@ public class Inventory {
         s.dragFromX = dragFrom.x;
         s.dragFromY = dragFrom.y;
         s.pinned.putAll(pinned);
-        for (Map.Entry<String, Point2i> e : relCell.entrySet()) {
-            s.relCell.put(e.getKey(), new Point2i(e.getValue()));
+        for (var e : relCell.short2ObjectEntrySet()) {
+            s.relCell.put(e.getShortKey(), new Point2i(e.getValue()));
         }
         return s;
     }
@@ -374,7 +373,7 @@ public class Inventory {
     private static ItemEntity createPreview(ItemStack stack, Point2i pos) {
         ItemEntity ent = WorldUtils.spawnItemEntity(stack, pos.x, pos.y);
         ent.updateLastPosition();
-        ent.preview = true;
+        ent.setPreview(true);
         ent.setPhase(animationPhase);
         return ent;
     }
@@ -387,7 +386,7 @@ public class Inventory {
         clearActive();
         computeDisplay();
         for (int i = 0; i < display.size(); i++) {
-            int itemIdx = display.get(i);
+            int itemIdx = display.getInt(i);
             Point2i target = targets.get(i);
             addActive(createPreview(allItems.get(itemIdx), target), itemIdx, target, false, false);
         }
@@ -413,7 +412,7 @@ public class Inventory {
         calcCandidates();
         computeDisplay();
 
-        Set<Integer> newVisible = new HashSet<>(display);
+        IntOpenHashSet newVisible = new IntOpenHashSet(display);
 
         for (ActiveEntity a : activeEntities) {
             if (a.leaving) {
@@ -427,16 +426,16 @@ public class Inventory {
         }
 
         for (int i = 0; i < display.size(); i++) {
-            int itemIdx = display.get(i);
+            int itemIdx = display.getInt(i);
             if (!isItemActive(itemIdx)) {
                 addActive(createPreview(allItems.get(itemIdx), targets.get(i)),
                         itemIdx, targets.get(i), false, true);
             }
         }
 
-        Map<Integer, Point2i> targetByItemIdx = new HashMap<>();
+        var targetByItemIdx = new Int2ObjectOpenHashMap<Point2i>();
         for (int i = 0; i < display.size(); i++) {
-            targetByItemIdx.put(display.get(i), targets.get(i));
+            targetByItemIdx.put(display.getInt(i), targets.get(i));
         }
         for (ActiveEntity a : activeEntities) {
             if (a.leaving || a.entering) {
@@ -464,28 +463,29 @@ public class Inventory {
         candidateByItem.clear();
         IntSet usedCandidates = new IntOpenHashSet();
 
-        Map<String, Integer> itemIdxByKey = new LinkedHashMap<>();
+        var itemIdxById = new Short2IntLinkedOpenHashMap();
+        itemIdxById.defaultReturnValue(-1);
         for (int i = 0; i < allItems.size(); i++) {
             if (allItems.get(i).count() > 0) {
-                itemIdxByKey.putIfAbsent(allItems.get(i).item().key, i);
+                itemIdxById.putIfAbsent(allItems.get(i).item().id, i);
             }
         }
 
-        for (Map.Entry<String, Integer> e : pinned.entrySet()) {
+        for (var e : pinned.short2IntEntrySet()) {
             if (usedCandidates.size() >= candidateCount) {
                 break;
             }
-            Integer itemIdx = itemIdxByKey.get(e.getKey());
-            if (itemIdx == null) {
+            int itemIdx = itemIdxById.get(e.getShortKey());
+            if (itemIdx < 0) {
                 continue;
             }
-            int anchor = e.getValue();
+            int anchor = e.getIntValue();
             if (WorkbenchLogic.isOpen() && anchor >= candidateCount) {
                 anchor = firstFreeCandidate(usedCandidates);
             } else if (anchor < 0 || anchor >= candidateCount || usedCandidates.contains(anchor)) {
                 anchor = nearestFree(anchor, usedCandidates);
             }
-            candidateByItem.put((int)itemIdx, anchor);
+            candidateByItem.put(itemIdx, anchor);
             usedCandidates.add(anchor);
         }
 
@@ -511,7 +511,7 @@ public class Inventory {
                 }
                 int chosen;
                 if (!relayout) {
-                    Point2i rel = relCell.get(allItems.get(itemIdx).item().key);
+                    Point2i rel = relCell.get(allItems.get(itemIdx).item().id);
                     if (rel != null) {
                         int desired = cellIndex(player.blockX() + rel.x, player.blockY() + rel.y);
                         if (desired >= 0 && freeCandidates.contains(desired)) {
@@ -543,7 +543,7 @@ public class Inventory {
         for (int i = 0; i < display.size(); i++) {
             Point2i target = targets.get(i);
             relCell.put(
-                    allItems.get(display.get(i)).item().key,
+                    allItems.get(display.getInt(i)).item().id,
                     new Point2i(target.x - player.blockX(), target.y - player.blockY()));
         }
         lastScroll = scrollOffset;
@@ -553,13 +553,13 @@ public class Inventory {
         if (freeCandidates.isEmpty()) {
             return;
         }
-        Set<Item> usedKeys = new HashSet<>();
+        var usedItemIds = new ShortOpenHashSet();
         for (int itemIdx : candidateByItem.keySet()) {
-            usedKeys.add(allItems.get(itemIdx).item());
+            usedItemIds.add(allItems.get(itemIdx).item().id);
         }
 
         for (Item relevantItem : CraftNeeds.collectRelevantKeys(WorkbenchLogic.getSelectedItem())) {
-            if (freeCandidates.isEmpty() || usedKeys.contains(relevantItem)) {
+            if (freeCandidates.isEmpty() || usedItemIds.contains(relevantItem.id)) {
                 return;
             }
             for (int i = 0; i < allItems.size(); i++) {
@@ -571,34 +571,34 @@ public class Inventory {
                     int chosen = freeCandidates.removeInt(0);
                     candidateByItem.put(i, chosen);
                     usedCandidates.add(chosen);
-                    usedKeys.add(relevantItem);
+                    usedItemIds.add(relevantItem.id);
                     break;
                 }
             }
         }
 
-        ArrayList<Integer> uniqueRest = new ArrayList<>();
-        ArrayList<Integer> dupRest = new ArrayList<>();
+        var uniqueRest = new IntArrayList();
+        var dupRest = new IntArrayList();
         for (int i = 0; i < allItems.size(); i++) {
             ItemStack item = allItems.get(i);
             if (candidateByItem.containsKey(i) || item.count() <= 0) {
                 continue;
             }
-            if (usedKeys.add(item.item())) {
+            if (usedItemIds.add(item.item().id)) {
                 uniqueRest.add(i);
             } else {
                 dupRest.add(i);
             }
         }
-        uniqueRest.sort(Comparator.comparing(idx -> allItems.get(idx).item().key));
-        dupRest.sort(Comparator.comparing(idx -> allItems.get(idx).item().key));
+        uniqueRest.sort(IntComparator.comparing(idx -> allItems.get(idx).item().key));
+        dupRest.sort(IntComparator.comparing(idx -> allItems.get(idx).item().key));
 
         Item selected = WorkbenchLogic.getSelectedItem();
         long selectedHash = selected == null ? 0L : selected.key.hashCode();
-        RandomGenerator rng = new SplittableRandom(selectedHash * 31L + compactKeySeed());
+        var rng = new SplittableRandom(selectedHash * 31L + compactKeySeed());
 
-        Collections.shuffle(uniqueRest, rng);
-        Collections.shuffle(dupRest, rng);
+        shuffle(uniqueRest, rng);
+        shuffle(dupRest, rng);
 
         for (int idx : uniqueRest) {
             if (freeCandidates.isEmpty()) {
@@ -618,6 +618,15 @@ public class Inventory {
         }
     }
 
+    private static void shuffle(IntArrayList list, RandomGenerator rng) {
+        for (int i = list.size(); i > 1; i--) {
+            int j = rng.nextInt(i);
+            int tmp = list.getInt(i - 1);
+            list.set(i - 1, list.getInt(j));
+            list.set(j, tmp);
+        }
+    }
+
     private static int firstFreeCandidate(IntSet used) {
         for (int i = 0; i < candidateCount; i++) {
             if (!used.contains(i)) {
@@ -631,7 +640,7 @@ public class Inventory {
         long sum = 0L;
         long mix = 0L;
         for (ItemStack stack : allItems) {
-            if (stack != null && stack.count() > 0) {
+            if (stack.count() > 0) {
                 //чудесатые буквы цифры
                 //ну ты жесть, Окиз
                 long h = stack.item().key.hashCode() * 0x9E3779B97F4A7C15L;
@@ -769,7 +778,6 @@ public class Inventory {
         }
         if (dropAny()) {
             rebuild();
-            return;
         }
     }
 
@@ -808,11 +816,11 @@ public class Inventory {
         ActiveEntity best = activeEntities.get(bestIndex);
         ItemEntity ent = best.entity;
         int itemIdx = best.itemIndex;
-        ent.preview = false;
+        ent.setPreview(false);
         ent.velocity().set(player.velocity().x, player.velocity().y);
         ent.acceleration().set(0, 0);
-        ent.selected = false;
-        ent.pinned = false;
+        ent.setSelected(false);
+        ent.setPinned(false);
         removeFromInv(itemIdx);
         removeActive(bestIndex);
         return true;
@@ -835,28 +843,34 @@ public class Inventory {
     }
 
     private static void reassignTargets() {
-        Map<String, Queue<Integer>> activeByKey = new HashMap<>();
+        var activeById = new Short2ObjectOpenHashMap<IntArrayFIFOQueue>();
         for (int i = 0; i < activeEntities.size(); i++) {
             ActiveEntity a = activeEntities.get(i);
             if (a.leaving) {
                 continue;
             }
-            activeByKey.computeIfAbsent(a.entity.itemStack.item().key, k -> new ArrayDeque<>()).add(i);
+            short itemId = a.entity.itemStack.item().id;
+            var queue = activeById.get(itemId);
+            if (queue == null) {
+                queue = new IntArrayFIFOQueue();
+                activeById.put(itemId, queue);
+            }
+            queue.enqueue(i);
         }
 
-        Map<String, Integer> neededByKey = new HashMap<>();
+        var neededById = new Short2IntOpenHashMap();
         for (int itemIdx : display) {
-            neededByKey.merge(allItems.get(itemIdx).item().key, 1, Integer::sum);
+            neededById.addTo(allItems.get(itemIdx).item().id, 1);
         }
 
         for (ActiveEntity a : activeEntities) {
             if (a.leaving) {
                 continue;
             }
-            String key = a.entity.itemStack.item().key;
-            int left = neededByKey.getOrDefault(key, 0);
+            short itemId = a.entity.itemStack.item().id;
+            int left = neededById.get(itemId);
             if (left > 0) {
-                neededByKey.put(key, left - 1);
+                neededById.put(itemId, left - 1);
             } else {
                 a.leaving = true;
                 a.entering = false;
@@ -865,10 +879,10 @@ public class Inventory {
         }
 
         for (int i = 0; i < display.size(); i++) {
-            int itemIdx = display.get(i);
+            int itemIdx = display.getInt(i);
             Point2i target = targets.get(i);
-            String key = allItems.get(itemIdx).item().key;
-            ActiveEntity a = takeActive(activeByKey.get(key));
+            short itemId = allItems.get(itemIdx).item().id;
+            ActiveEntity a = takeActive(activeById.get(itemId));
 
             if (a != null) {
                 ItemStack stack = allItems.get(itemIdx);
@@ -880,7 +894,7 @@ public class Inventory {
                     ItemEntity replacement = WorldUtils.spawnItemEntity(stack, oldX, oldY);
 
                     replacement.updateLastPosition();
-                    replacement.preview = true;
+                    replacement.setPreview(true);
                     replacement.setPhase(animationPhase);
                     a.entity = replacement;
                     a.spawnTicks = 0;
@@ -895,9 +909,9 @@ public class Inventory {
         updateSelection();
     }
 
-    private static ActiveEntity takeActive(Queue<Integer> candidates) {
+    private static ActiveEntity takeActive(IntArrayFIFOQueue candidates) {
         while (candidates != null && !candidates.isEmpty()) {
-            ActiveEntity a = activeEntities.get(candidates.poll());
+            ActiveEntity a = activeEntities.get(candidates.dequeueInt());
             if (!a.leaving) {
                 return a;
             }
@@ -930,8 +944,8 @@ public class Inventory {
         for (ActiveEntity a : activeEntities) {
             ItemEntity ent = a.entity;
             if (a.itemIndex < 0 || a.itemIndex >= allItems.size()) {
-                ent.selected = false;
-                ent.pinned = false;
+                ent.setSelected(false);
+                ent.setPinned(false);
                 continue;
             }
             boolean selected = false;
@@ -939,8 +953,8 @@ public class Inventory {
                 Point2i slot = allSlots.get(a.itemIndex);
                 selected = player.itemInHandIdx.equals(slot);
             }
-            ent.selected = selected;
-            ent.pinned = pinned.containsKey(allItems.get(a.itemIndex).item().key);
+            ent.setSelected(selected);
+            ent.setPinned(pinned.containsKey(allItems.get(a.itemIndex).item().id));
         }
     }
 
@@ -1308,27 +1322,26 @@ public class Inventory {
         }
 
         Point2i toCell = activeEntities.get(toEntIdx).target;
-        relCell.put(fromStack.item().key,
+        relCell.put(fromStack.item().id,
                 new Point2i(toCell.x - player.blockX(), toCell.y - player.blockY()));
-        relCell.put(toStack.item().key,
+        relCell.put(toStack.item().id,
                 new Point2i(dragFrom.x - player.blockX(), dragFrom.y - player.blockY()));
 
-        updatePin(fromStack.item().key, toCell);
-        updatePin(toStack.item().key, dragFrom);
+        updatePin(fromStack.item().id, toCell);
+        updatePin(toStack.item().id, dragFrom);
 
         rebuildAfterSwap();
     }
 
-    private static void updatePin(String key, Point2i cell) {
-        Integer pinnedAnchor = pinned.get(key);
-        if (pinnedAnchor == null) {
+    private static void updatePin(short itemId, Point2i cell) {
+        if (!pinned.containsKey(itemId)) {
             return;
         }
         int newAnchor = cellIndex(cell.x, cell.y);
         if (newAnchor >= 0) {
-            pinned.put(key, newAnchor);
+            pinned.put(itemId, newAnchor);
         } else {
-            pinned.remove(key);
+            pinned.remove(itemId);
         }
     }
 
@@ -1348,16 +1361,16 @@ public class Inventory {
         if (player.itemInHandIdx.equals(slot)) {
             player.resetItemInHand();
         }
-        pinned.remove(stack.item().key);
+        pinned.remove(stack.item().id);
 
         var mw = input.mouseWorldPos();
-        ent.preview = false;
+        ent.setPreview(false);
         ent.setPosition(mw.x, mw.y);
         ent.updateLastPosition();
         ent.velocity().set(0, 0);
         ent.acceleration().set(0, 0);
-        ent.selected = false;
-        ent.pinned = false;
+        ent.setSelected(false);
+        ent.setPinned(false);
 
         removeActive(fromEntIdx);
         rebuild();
@@ -1369,12 +1382,12 @@ public class Inventory {
             return;
         }
         int itemIdx = activeItemIdx(i);
-        String key = allItems.get(itemIdx).item().key;
-        if (pinned.containsKey(key)) {
-            pinned.remove(key);
+        short itemId = allItems.get(itemIdx).item().id;
+        if (pinned.containsKey(itemId)) {
+            pinned.remove(itemId);
         } else {
             int candIdx = candidateByItem.get(itemIdx);
-            pinned.put(key, candIdx);
+            pinned.put(itemId, candIdx);
         }
         reconcile();
         updateActive();
@@ -1415,7 +1428,7 @@ public class Inventory {
         return activeEntities.get(index).itemIndex;
     }
 
-    private static class ActiveEntity {
+    private static final class ActiveEntity {
         ItemEntity entity;
         int itemIndex;
         Point2i target;

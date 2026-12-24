@@ -52,7 +52,7 @@ public final class TherMapCpu {
         if (back == null) {
             return;
         }
-        for (int i = startIdx; i < startIdx + count; i++) {
+        for (int i = startIdx, endIdx = startIdx + count; i < endIdx; i++) {
             back[i] += delta;
         }
     }
@@ -66,17 +66,12 @@ public final class TherMapCpu {
     void update(BatchScope scope, boolean simplifyThisFrame, int currentParity, boolean fallback) {
         ensureFallbackBuffers();
 
-        // CPU solve: either the fallback after a failed GPU tick or the whole tick in CPU
-        // mode. No try/finally: an exception aborts the tick anyway (runTick catches it)
-        // and only this sample is lost; cpu.tickTotal still records the attempt.
         String simulateScope = fallback ? "cpu.simulateFallback" : "cpu.simulate";
         long profSimulate = ScopeProfiler.begin();
 
         int shift = chunkShift;
         int mask = (1 << shift) - 1;
         float grav = USE_GRAVITY ? GRAVITY_STRENGTH : 0f;
-        boolean simpleVAdvection = USE_SIMPLE_VELOCITY_ADVECTION;
-        boolean noVelDiffusion = DISABLE_VELOCITY_DIFFUSION;
 
         recomputeSunFactors();
 
@@ -205,7 +200,7 @@ public final class TherMapCpu {
 
                         float nextVx;
                         float nextVy;
-                        if (noVelDiffusion) {
+                        if (DISABLE_VELOCITY_DIFFUSION) {
                             nextVx = vx[idx] * DAMPING;
                             nextVy = fma(currentT, BUOYANCY_K, vy[idx]) * DAMPING;
                         } else {
@@ -550,7 +545,7 @@ public final class TherMapCpu {
                         if (!cellAdvectionSimplified) {
                             tempsNext[idx] = sampleWithCorrection(temps, idx, x, y, rayX, rayY, true, temps[idx]);
 
-                            if (simpleVAdvection) {
+                            if (USE_SIMPLE_VELOCITY_ADVECTION) {
                                 int srcX = Math.floorMod((int)(rayX + 0.5), WORLD_WIDTH);
                                 int srcY = Math.clamp((int)(rayY + 0.5f), 1, WORLD_HEIGHT - 2);
                                 int srcIdx = srcY * WORLD_WIDTH + srcX;
@@ -643,29 +638,6 @@ public final class TherMapCpu {
         }
         float rawK = CONDUCTIVITY_SCALE * (kA + kB) * 0.5f;
         float maxK = 0.25f * Math.min(capA, capB) / DT;
-        return Math.min(rawK, maxK);
-    }
-
-    static float faceConductance(float condA, float capA, float condB, float capB) {
-        if (condA <= 0f || condB <= 0f) {
-            return 0f;
-        }
-        float rawK = (condA + condB) * 0.5f;
-        float maxK = 0.25f * Math.min(capA, capB) / DT;
-        return Math.min(rawK, maxK);
-    }
-
-    static float blockCapacity(Block block) {
-        float cap = block.thermalCapacity;
-        return cap > 0f ? Math.max(cap * CAPACITY_SCALE, MIN_CAPACITY) : 1f;
-    }
-
-    static float getFaceConductance(Block blockA, Block blockB) {
-        if (blockA.thermalConductivity <= 0f || blockB.thermalConductivity <= 0f) {
-            return 0f;
-        }
-        float rawK = CONDUCTIVITY_SCALE * (blockA.thermalConductivity + blockB.thermalConductivity) * 0.5f;
-        float maxK = 0.25f * Math.min(blockCapacity(blockA), blockCapacity(blockB)) / DT;
         return Math.min(rawK, maxK);
     }
 

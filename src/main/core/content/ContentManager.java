@@ -15,6 +15,8 @@ import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.jetbrains.annotations.Contract;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -89,7 +91,7 @@ public final class ContentManager {
             Reference2ObjectOpenHashMap<Class<? extends ContentType>, HashMap<String, ContentType>> contentMap,
             ContentLoader loader)
     {
-        var index = contentMap.computeIfAbsent(source.type.classType, k -> new HashMap<>());
+        var index = contentMap.computeIfAbsent(source.type.classType, _ -> new HashMap<>());
         try (var dirstr = Files.newDirectoryStream(source.dir, file -> file.getFileName().toString().endsWith(".json"))) {
             for (Path file : dirstr) {
                 try {
@@ -115,7 +117,7 @@ public final class ContentManager {
     {
 
         var tagsDir = contentDir.resolve("tags");
-        var tagMap = contentMap.computeIfAbsent(Tag.class, k -> new HashMap<>());
+        var tagMap = contentMap.computeIfAbsent(Tag.class, _ -> new HashMap<>());
 
         try (var dirstr = Files.newDirectoryStream(tagsDir, file -> file.getFileName().toString().endsWith(".json"))) {
             for (Path file : dirstr) {
@@ -177,7 +179,7 @@ public final class ContentManager {
                 // Крафт из рук
                 craftableByPlayer.add(item);
             } else {
-                craftableByWorkbench.computeIfAbsent(item.createWith.id, k -> new ArrayList<>()).add(item);
+                craftableByWorkbench.computeIfAbsent(item.createWith.id, _ -> new ArrayList<>()).add(item);
             }
         }
 
@@ -186,7 +188,7 @@ public final class ContentManager {
     }
 
     private void generateBlockItems(Reference2ObjectOpenHashMap<Class<? extends ContentType>, HashMap<String, ContentType>> contentMap) {
-        var itemIndex = contentMap.computeIfAbsent(Item.class, k -> new HashMap<>());
+        var itemIndex = contentMap.computeIfAbsent(Item.class, _ -> new HashMap<>());
         for (var block : content(contentMap, Block.class).values()) {
             var itemBlock = new ItemBlock(block.key);
             itemBlock.block = block;
@@ -274,7 +276,8 @@ public final class ContentManager {
         return gen.complete();
     }
 
-    public List<Item> getCraftsFor(Block createWith) {
+    @Contract("null -> !null")
+    public @Nullable List<Item> getCraftsFor(@Nullable Block createWith) {
         return createWith == null
                 ? craftableByPlayer
                 : craftableByWorkbench.get(createWith.id);
